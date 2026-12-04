@@ -27,7 +27,20 @@ LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명�
 with st.expander("△ 설정", expanded=False):
     c1, c2 = st.columns(2)
     equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, 80.0, 10.0, key="equity")
-    mult = c2.select_slider("배율 (1.5 권장 · 4~5는 성장 최대지만 낙폭 −40~−50%)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0], value=1.5, key="mult")
+    bmode = c2.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
+    if bmode.startswith("자동"):
+        b1, b2, b3 = st.columns(3)
+        peak = b1.number_input("계좌 고점 자본 (USDT)", 10.0, 10_000_000.0, float(equity), 10.0, key="peak", help="지금까지 가장 컸던 계좌 자본. 자본이 이보다 커지면 이 값도 올려 주세요")
+        dep_pk = b2.number_input("고점 뒤 넣은 돈 (USDT)", 0.0, 10_000_000.0, 0.0, 10.0, key="dep_pk", help="고점을 찍은 뒤 새로 입금한 금액 — 입금은 수익이 아니라서 낙폭 계산에서 뺌")
+        mmax = b3.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], value=3.0, key="mmax", help="처음 2~3달은 3 → 실제 손익이 앱 기록의 70% 이상 따라오면 6")
+        _base = max(equity - dep_pk, 0.0); peak = max(peak, _base); dd_now = 1 - _base / peak if peak > 0 else 0.0
+        mult = round(float(mmax * np.clip((1 - dd_now - 0.5) / (0.5 * max(1 - dd_now, 1e-9)), 0, 1)), 1)
+        st.caption(("지금이 고점" if dd_now < 0.005 else f"고점 대비 −{dd_now:.0%}") + f" → **이번 배율 {mult:g}** (최대 {mmax:g} · 고점에서 최대, −20%면 {mmax * 0.75:.1f}, −40%면 {mmax / 3:.1f}, −50%면 0 · 같은 규칙: 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반)")
+    else:
+        mult = c2.select_slider("배율 (1.5 기본 · 4~6은 성장 크지만 낙폭 −45~−60%)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0], value=1.5, key="mult")
+    LEV_SET, MARGIN = (3, "격리") if mult <= 2 else (10, "교차")
+    NCAP = 2.5 * equity          # 코인당 명목 상한 (두 코인 합 자본의 5배) — 한 봉 급락에 계좌가 사라지지 않게
+    if mult > 2: st.caption(f"배율 {mult:g} → 거래소는 **교차 증거금 · 레버리지 10배**로 설정 (명목 합이 자본의 5배를 넘지 않게 앱이 자름)")
     order = st.radio("주문 방식", ["지정가 (Post-only, 메이커) — 권장", "시장가 (테이커)"], horizontal=True, key="order")
     mtf_on = st.checkbox("흐름 정렬 역가중 (기본) — 주봉·일봉·4시간이 모두 같으면 ½, 4시간이 둘 다 거스르면 1.5배 · 11년 확인: 최근 5년은 좋았고(샤프 0.63→0.96) 2015~2021엔 나빴음(2.31→2.02), 낙폭은 줄어듦", True, key="mtf_on")
     shape_on = st.checkbox("두 달 모양 반반 운용 (실험) — 4시간 방식 절반 + 일봉 60일 모양 절반을 한 수량으로 합침", False, key="shape_on")
@@ -192,6 +205,7 @@ STEP = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}   # 비트겟 최소 주문 단위(�
 
 def qty(notional: float, price: float, step: float) -> float:
     """주문 가능한 수량(부호 포함): 거래소 단위로 반올림, 5 USDT 미만이면 0."""
+    notional = float(np.clip(notional, -NCAP, NCAP)) if "NCAP" in globals() else notional
     q = round(abs(notional) / price / step) * step
     return 0.0 if q * price < MIN_NOTIONAL else float(np.sign(notional) * q)
 
@@ -546,7 +560,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     entry = ""
     if has and px:
         ent = px[2] if q_now < 0 else px[1]
-        entry = (f"{'매도1호가' if q_now < 0 else '매수1호가'} {ent:,.{pf}f} 지정가" if MAKER else "시장가") + f" · {LEV_SET}배 격리 · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT"
+        entry = (f"{'매도1호가' if q_now < 0 else '매수1호가'} {ent:,.{pf}f} 지정가" if MAKER else "시장가") + f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT"
     elif abs(notional) > 0.5:
         entry = f"목표 {abs(notional):.0f} USDT < 최소 {stp} {nm}(약 {stp*last:,.0f} USDT) → 관망"
     tab_info.markdown(f"**△ {nm} 참고**")
@@ -572,7 +586,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     kind, ktxt = TL.classify(ref_q, q_now, last, ref_e, stp, nm)
     if px and MAKER and abs(q_now - ref_q) > 1e-12:        # 주문 방향 = 바뀌는 쪽 (숏 줄이기 = 사기 → 매수1호가)
         _buy = q_now - ref_q > 0
-        entry = f"{'매수1호가' if _buy else '매도1호가'} {(px[1] if _buy else px[2]):,.{pf}f} 지정가 {'사기' if _buy else '팔기'}" + (f" · {LEV_SET}배 격리 · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT" if has else "")
+        entry = f"{'매수1호가' if _buy else '매도1호가'} {(px[1] if _buy else px[2]):,.{pf}f} 지정가 {'사기' if _buy else '팔기'}" + (f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT" if has else "")
     if kind in ("부분익절", "익절") and trl and TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) == 1.0 and TL.factor(trl, float(np.sign(_raw))) < 1.0:
         ktxt += " · 최고점 대비 2ATR 되돌림"
     # 진입 뒤 평단 (다음 마감 판정용)
@@ -782,6 +796,27 @@ try:
 except Exception:
     pass
 
+with tab_info.expander("△ 최적 배율 — 낙폭 바닥 규칙 (12-04)", expanded=False):
+    st.markdown("""
+**조건**: 80 USDT 시작 · 매달 10만원 · 2032년 말 50억. 앱 11년 4시간 손익(코인베이스 BTC·ETH)을 30일 덩어리로 섞어 3,000번, 3년에 한 번 한 봉 급락(BTC −25%·ETH −30%) 넣고 청산까지 반영.
+낙폭은 입금을 뺀 '좌당 가치'로 잼 (교차 검토 반영). **그대로** = 검증 성적이 실전에서도 그대로 · **절반** = 수익이 절반만.
+
+| 규칙 | 50억 확률 (그대로) | 2032 중앙 | 중간 낙폭 그대로 → 절반 | −50% 넘는 경우 (절반) | 청산 |
+|---|---|---|---|---|---|
+| 고정 3 | 0% | 2.0억 | −34% → −50% | 49% | 0% |
+| 고정 4 | 6% | 6.3억 | −43% → −61% | 86% | 1% |
+| **낙폭 바닥 최대 6 · 한계 50%** | **20%** | **8.2억** | **−46% → −49%** | **5%** | 3% |
+| 고정 6 + 브레이크 (−35%면 3) | 31% | 16.3억 | −49% → −61% | 94% | 3% |
+| 고정 5 | 29% | 18.4억 | −51% → −71% | 98% | 3% |
+| 고정 8 | 76% | 249억 | −72% → −90% | 100% | 11% |
+
+- **결정**: 청산 3% 이하 + 수익이 절반이어도 중간 낙폭 60% 안 → 이 둘을 지키는 것 중 50억 확률이 가장 높은 '낙폭 바닥 최대 6 · 한계 50%'.
+- 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반 → 고점 6 · −10% 5.3 · −20% 4.5 · −30% 3.4 · −40% 2.0 · −50% 0.
+- 수익이 절반이면 어떤 규칙도 50억 0~6% — 목표는 '실전에서 우위가 남느냐'와 입금액에 달림. 매달 30만·50만이면 (브레이크 규칙 기준) 17% → 34% → 46%.
+- 롱·숏 따로 배율: 2016~21에서 정한 비율을 2022~26에 그대로 쓰면 같은 위험에서 손해 → 같은 배율.
+- 명목 상한(두 코인 합 자본 5배)은 확률을 조금만 깎음(20%→18%). 배율 2 넘으면 거래소 교차 증거금·레버리지 10배.
+- 순서: 최대 3으로 2~3달 실전 확인 → 실제 손익이 앱 기록의 70% 이상이면 최대 6.
+""")
 with tab_info.expander("△ 두 갈래 — 설명 모델(가격이 왜 여기인가) vs 수익 모델(돈 버는 변수) (12-01)", expanded=False):
     st.markdown("""
 **① 설명 모델 — 매매 신호 아님, 상황 이해·시나리오용** (코인베이스 BTC·ETH, 12-01 기준)
