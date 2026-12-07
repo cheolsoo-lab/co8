@@ -48,6 +48,7 @@ with st.expander("△ 설정", expanded=False):
     flow_on = st.checkbox("돈의 흐름 주머니 (기본·권장) — 테더·코인베이스 프리미엄이 높으면 롱 쪽, 낮으면 숏 쪽으로 최대 변동성 목표의 ½ 추가 · 비트겟 2022-08~ 샤프 1.77→1.95", True, key="flow_on")
     ex_on = st.checkbox("거래소 순유출 주머니 (시험 · 엄격 기준 미달) — 최근 30일 코인이 거래소에서 빠져나가면 롱 쪽, 들어오면 숏 쪽으로 변동성 목표의 ¼ 추가 · 비트겟 2022-08~ 샤프 2.15→2.23 (½이면 2.30), 바이낸스 2018~22 1.50→1.71", False, key="ex_on")
     val_on = st.checkbox("가치 구간 보정 (시험 · 엄격 기준 미달) — 온체인 MVRV(가격÷실현가) 0.95 아래부터 숏을 줄여 0.65 아래면 숏 끄고 작은 롱 · 샤프 2.13→2.19 (하루 늦으면 +0.04) · 방향을 더 맞히는 게 아니라 흔들림만 조금 줄임 · ETH 2018~19 같은 긴 하락장에선 손해", False, key="val_on")
+    bot_on = st.checkbox("바닥 확인 롱 (시험 · 엄격 기준 미달) — MVRV<1·200일선 아래에서 '높은 저점 + 25일선 회복'이 뜨면 롱 1몫 덧댐(앱 숏은 그대로, 직전 20일 최저 아래 손절) · 샤프 2.13→2.20, 2022~26 1.71→1.74, 배율 3 연 +126→+143%", False, key="bot_on")
     trail_on = st.checkbox("추적 부분익절 (기본·권장) — 방향 시작 뒤 유리하게 2ATR 이상 갔다가 최고점에서 2ATR 되돌리면 절반 익절 · 비트겟 2022-08~ 샤프 1.95→2.15, 낙폭 −16%→−12% (같은 배율이면 연 수익은 조금 줄고, 같은 낙폭이면 성장 ↑)", True, key="trail_on")
     wave_on = st.checkbox("파동 국면 크기 (기본·권장) — 중파동이 높은 저점(2파)·4파 확인 뒤 새로 시작하면 그 방향 1.5배·반대 ½ · 11년 샤프 1.89→2.04, 비트겟 5년 1.36→1.55", True, key="wave_on")
     mode = st.radio("매매 방식 (하나만 고르기 — 둘은 보는 기간이 달라 서로 다른 말을 할 수 있음)",
@@ -103,6 +104,7 @@ FLOW = bool(flow_on) and not SWING
 TRAIL = bool(trail_on) and not SWING
 EXCH = bool(ex_on) and not SWING
 VALUE = bool(val_on) and not SWING
+BOT = bool(bot_on) and not SWING
 import cycle_live as CYv
 CYS = CYv.state()
 WP = False   # 횡보면 ½: 11년 확인(2015~2021 처음 보는 기간)에서 나빠져 옵션 삭제 (cosmos.py · macro.py)
@@ -460,6 +462,20 @@ for _s, _n in COINS.items():
         except Exception:
             _rp = None
         VAL[_n] = VLv.state(_n, rows[_s][0], _rp)
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_d1(symbol: str):
+    return data.drop_unclosed(data.fetch_candles(symbol, "1D", 400), "1D")
+
+
+import bottom_live as BLv
+BOTS = {}
+for _s, _n in COINS.items():
+    if _s in rows:
+        try:
+            _d1 = load_d1(_s)
+        except Exception:
+            _d1 = None
+        BOTS[_n] = BLv.state(_n, rows[_s][0], _d1, VAL[_n]["rp"] if VAL.get(_n) else None)
 if any(VAL.values()):
     tab_info.caption("가치 구간 (MVRV = 어제 종가 ÷ 실현가) · " + " · ".join(f"{n_} {s_['mvrv']:.2f} (실현가 {s_['rp']:,.0f}, {s_['src']})" for n_, s_ in VAL.items() if s_)
                      + (" — 숏 줄임·가치 롱에 반영" if VALUE else " — 표시만 (설정에서 켤 수 있음)"))
@@ -572,8 +588,9 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     trl = v.get("trail") if TRAIL else None
     tfx = (lambda raw, price=None: TL.factor(trl, float(np.sign(raw)), price)) if trl else (lambda raw, price=None: 1.0)
     _raw = k * (wt * v["pos"] * fx(v["pos"]) * wf * wvf(v["pos"]) + sp + tp)
-    vs = VAL.get(nm) if VALUE else None                                   # 가치 구간 보정 (깊은 바닥: 숏 줄임 + 작은 롱)
-    notional = VLv.adjust(_raw * tfx(_raw), k, vs)
+    vs = VAL.get(nm) if VALUE else None                                  # 가치 구간 보정 (깊은 바닥: 숏 줄임 + 작은 롱)
+    bsl = k * BOTS[nm]["sleeve"] if (BOT and BOTS.get(nm)) else 0.0       # 바닥 확인 롱 몫 (시험)
+    notional = VLv.adjust(_raw * tfx(_raw), k, vs) + bsl
     px = live_px(sym); last = px[0] if px else v["close"]
     stp = STEP[sym]; dq = max(0, -int(np.floor(np.log10(stp))))
     q_now = qty(notional, last, stp); has = q_now != 0
@@ -593,11 +610,11 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     if WAVE: T = WL.split_rows(T, v.get("wave"))
     if trl: T = TL.split_rows(T, trl)
     raw_of = lambda r: k * (wt * r["pos"] * fx(r["pos"]) * wfx(r) * wvr(r) + sp + tp_next)
-    tgt_of = lambda r: VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs)
+    tgt_of = lambda r: VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs) + bsl
     up = dn = None
     # 기준 포지션: 내 입력 또는 '직전 마감 목표를 그대로 따랐다'
     _rawp = k * (wt * v["pos_prev"] * fx(v["pos_prev"]) * CL.factor(v.get("er_prev") if WP else None) * (WL.factor(v.get("wave_prev"), float(np.sign(v["pos_prev"]))) if WAVE else 1.0) + sp + tp)
-    q_prev = qty(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs), last, stp)
+    q_prev = qty(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs) + bsl, last, stp)
     def app_entry(q):
         for st_ in (v.get("trail"), v.get("trail_prev")):
             if st_ and st_.get("dir") and np.sign(q) == st_["dir"]: return st_["c0"], st_["t0"]
@@ -701,6 +718,11 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         _exc = chip(f"거래소 30일 {'순유출' if OCH[nm]['pct30'] < 0 else '순입금'} {_oz:+.1f}σ" + (f" → {'롱' if exs > 0 else '숏'} 쪽 +{abs(k * exs):,.0f}" if (EXCH and abs(k * exs) >= 0.5) else ""), _oz if abs(_oz) >= 0.5 else 0)
         if EXCH: chips += _exc
         else: more += _exc
+    if BOTS.get(nm):
+        _bx = BOTS[nm]
+        _bc = chip(BLv.label(_bx, 0) +(f" → 롱 +{bsl:,.0f}" if bsl >= 0.5 else ""), 1 if _bx["active"] else 0)
+        if BOT and _bx["active"]: chips += _bc
+        else: more += _bc
     if VAL.get(nm):
         _vs = VAL[nm]
         _vc = chip((f"가치 {VLv.label(_vs)}" + (f" → 롱 +{k * _vs['vl']:,.0f}" if k * _vs["vl"] >= 0.5 else "")) if VALUE
@@ -825,6 +847,49 @@ try:
                            "한두 달 성적으로 방법을 바꾸지 마세요.")
 except Exception:
     pass
+
+with tab_info.expander("△ 흐름 전환 — 빨리 잡으면 더 버나 (12-07)", expanded=False):
+    st.markdown("""
+**앱 손익을 흐름 전환 기준으로 쪼갬** (2016~, 배율 1, BTC·ETH 합): 10일 넘게 간 흐름 **+828%** · 10일 안에 끝난 방향(가짜 전환) **−201%** (연 약 −10%) · 전환점→앱이 따라잡기까지(평균 8.5일) −68% (같은 손실의 다른 단면).
+→ 가짜 전환 손실은 긴 흐름을 잡기 위한 '보험료'. 미리 구분할 수 있으면 좋지만, 아래 시험에서 구분되지 않았음.
+
+| 시험 (기준 = 앱 그대로 샤프 2.13) | 따라잡기 | 가짜 뒤집힘/년 | 샤프 |
+|---|---|---|---|
+| 앱 그대로 | 8.5일 | 62 | 2.13 |
+| ① 빠르게: 추세 3·7·14·30일 / 7·14·30일 | 6.2 / 7.6일 | 93 / 82 | 1.82 / 1.93 |
+| ① 빠르게: 돌파 반대면 탈출 · 급변 감지 · 일찍 갈아타기 (8종) | 5.8~9.8일 | 55~66 | 1.79~2.14 |
+| ② 작게 시작 (새 방향 1~6일 동안 키움 · 1ATR 전 ½ · 문턱) | 8.7~17.6일 | 11~57 | 2.02~2.11 |
+| ③ 맞은 흐름(10~20일·2~3ATR)에 1.3~2배 | 8.5일 | 62 | 2.14~2.18 |
+| ④ 완충 0.25 + 새 방향 1ATR 전 ½ | 12.1일 | 45 | 2.18 |
+
+- **빠르게 할수록 나빠짐**: 따라잡기가 2~3일 빨라지는 이득보다 가짜 전환에 더 속는 손해가 큼. 지금 앱 속도가 균형점 근처.
+- ④는 낙폭이 줄어 보였지만 교차 검토: **평균 노출이 13% 작아진 효과** — 같은 변동성으로 맞추면 연도별 낙폭·성장률 같음, 2022~26은 약간 손해, 30일 덩어리 섞기 500번에서 앞선 비율 58% (구분 안 됨).
+- 50억 시뮬레이션: 전체 자료로는 노출을 맞춰도 20→27%였지만 **2022년 이후 자료만 쓰면 7→8% (중앙 1.78→1.67억)** — 2022년 한 구간 덕. 채택 안 함.
+- **결론**: 흐름 전환은 지금 앱(평균 8.5일 뒤 따라잡기 + 추적 부분익절 + 파동 국면)으로 둠. 더 벌려면 방법보다 배율(낙폭 바닥 규칙)·입금액·실전에서 우위 유지가 결정적.
+""")
+
+with tab_info.expander("△ 바닥 예측 — 큰 롱 자리를 미리 잡을 수 있나 (12-07)", expanded=False):
+    st.markdown("""
+**큰 롱** = 그날 종가에 사서 90일 안에 −10%보다 +30%에 먼저 닿는 날. 일봉 BTC 2011~ · ETH 2016~. 개발 ~2021, **2022~26은 마지막에 한 번만 확인**.
+매매 성적 = 직전 20일 최저 × 0.98 손절, +15% 가면 본전 손절, 최대 90일 (R = 손절폭 대비 수익 배수).
+
+| 신호 | 큰 롱 적중 (개발 / 2022~26) | 평균 R (개발) | 바닥 뒤 |
+|---|---|---|---|
+| 폭락장(1년 고점 −40%) 아무 날 | 36% / 29% | +2.1 | |
+| 같은 국면(MVRV<1·200일선 아래) 아무 날 | BTC 50%·ETH 35% / 38%·36% | +2.8·+1.6 | |
+| 깊은 바닥 진입 · 투매일 · RSI 과매도 (미리 찍기) | **0~25%** | | 0~4일 전 |
+| 스트리머 EMA 7/25 골든크로스 | 37~42% | | 10~15일 |
+| 앱이 롱으로 돌아선 날 | 38% / 25~33% | +0.7~0.9 | 8일 |
+| **V1: 높은 저점 + 25일선 회복 (MVRV<1·200일선 아래)** | **57% / BTC 50%·ETH 43%** | **+5.0~5.9** | 12~30일 |
+
+- **바닥을 미리 찍는 건 안 됨 (가장 단단한 결론)**: 미리 찍는 신호 약 12/52 = 23% vs 36% (p≈0.03), 진입 뒤 30일 추가 하락 중앙 −15~−23% → 손절에 먼저 걸림 (레버리지면 더 치명적).
+- **교차 검토(순열 1000번)로 깎인 것**: V1이 '같은 국면 아무 날'보다 낫다는 근거는 없음 — 남겨둔 구간 5/11 vs 36% (p≈0.34), 코인별 p≈0.5. 평균 R도 극단값 하나(ETH 2016-12 +31.6R)가 좌우.
+  신호 약 45가지를 시험한 것을 감안하면 개발 구간 57%/57%는 우연으로도 나올 수 있는 수준. '높은 저점' 조건의 추가 가치도 확인 안 됨.
+- **정직한 결론**: 정보는 '언제'가 아니라 **'국면'(MVRV<1·200일선 아래)**에 있음. 이 국면의 아무 날도 90일 안 큰 롱 36~50%. 그 안에서 정확한 날을 고르는 방법은 검증되지 않음.
+  확인형(25일선 회복)은 '미리 찍기'의 손절 함정을 피하는 정도 — 바닥보다 12~30일 늦음. 앱도 바닥 뒤 평균 8일쯤 롱으로 돌아섬.
+- **앱에 덧대기** (설정 '바닥 확인 롱', 기본 꺼짐): 샤프 2.13→2.20, 배율 3 연 +126→+143% — 설계를 전체 기간을 보며 골라 2022~26(1.71→1.74)도 깨끗한 확인이 아님. 엄격 기준 미달.
+- 지금처럼 V1이 뜨려면 '높은 저점' 때문에 가장 빨라도 12-25, 그리고 반등이 필요 (BTC는 25일선 위·실현가 아래라는 좁은 가격대).
+""")
 
 with tab_info.expander("△ 상황별 방법 고르기 — 차트 파악 뒤 골라 쓰면 더 버나 (12-07)", expanded=False):
     st.markdown("""
