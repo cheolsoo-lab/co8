@@ -47,6 +47,7 @@ with st.expander("△ 설정", expanded=False):
     trap_on = st.checkbox("베어트랩 추가 (엄격 기준 통과 · 설정값 민감) — 직전 저점을 깼다가 3봉 안에 되돌아오면 24시간 롱 추가", False, key="trap_on")
     flow_on = st.checkbox("돈의 흐름 주머니 (기본·권장) — 테더·코인베이스 프리미엄이 높으면 롱 쪽, 낮으면 숏 쪽으로 최대 변동성 목표의 ½ 추가 · 비트겟 2022-08~ 샤프 1.77→1.95", True, key="flow_on")
     ex_on = st.checkbox("거래소 순유출 주머니 (시험 · 엄격 기준 미달) — 최근 30일 코인이 거래소에서 빠져나가면 롱 쪽, 들어오면 숏 쪽으로 변동성 목표의 ¼ 추가 · 비트겟 2022-08~ 샤프 2.15→2.23 (½이면 2.30), 바이낸스 2018~22 1.50→1.71", False, key="ex_on")
+    val_on = st.checkbox("가치 구간 보정 (시험 · 엄격 기준 미달) — 온체인 MVRV(가격÷실현가) 0.95 아래부터 숏을 줄여 0.65 아래면 숏 끄고 작은 롱 · 샤프 2.13→2.19 (하루 늦으면 +0.04) · 방향을 더 맞히는 게 아니라 흔들림만 조금 줄임 · ETH 2018~19 같은 긴 하락장에선 손해", False, key="val_on")
     trail_on = st.checkbox("추적 부분익절 (기본·권장) — 방향 시작 뒤 유리하게 2ATR 이상 갔다가 최고점에서 2ATR 되돌리면 절반 익절 · 비트겟 2022-08~ 샤프 1.95→2.15, 낙폭 −16%→−12% (같은 배율이면 연 수익은 조금 줄고, 같은 낙폭이면 성장 ↑)", True, key="trail_on")
     wave_on = st.checkbox("파동 국면 크기 (기본·권장) — 중파동이 높은 저점(2파)·4파 확인 뒤 새로 시작하면 그 방향 1.5배·반대 ½ · 11년 샤프 1.89→2.04, 비트겟 5년 1.36→1.55", True, key="wave_on")
     mode = st.radio("매매 방식 (하나만 고르기 — 둘은 보는 기간이 달라 서로 다른 말을 할 수 있음)",
@@ -101,6 +102,7 @@ WAVE = bool(wave_on) and not SWING
 FLOW = bool(flow_on) and not SWING
 TRAIL = bool(trail_on) and not SWING
 EXCH = bool(ex_on) and not SWING
+VALUE = bool(val_on) and not SWING
 import cycle_live as CYv
 CYS = CYv.state()
 WP = False   # 횡보면 ½: 11년 확인(2015~2021 처음 보는 기간)에서 나빠져 옵션 삭제 (cosmos.py · macro.py)
@@ -440,6 +442,27 @@ except Exception:
 if OCH:
     tab_info.caption("거래소 30일 입출금(유통량 대비) · " + " · ".join(f"{c_} {'순유출' if OCH[c_]['pct30'] < 0 else '순입금'} {abs(OCH[c_]['pct30']):.2f}% ({OCH[c_]['z']:+.1f}σ)" for c_ in ("BTC", "ETH"))
                      + f" · {OCH['BTC']['t']} 기준" + (" — 크기에 반영" if EXCH else " — 표시만 (설정에서 켤 수 있음)"))
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def load_rp(coin: str):
+    import value_live as VLv
+    r = VLv.fetch_rp(coin)
+    if r is None:
+        raise RuntimeError("실현가 API 실패")   # 실패는 캐시하지 않음 (다음 접속 때 다시 시도)
+    return r
+
+
+import value_live as VLv
+VAL = {}
+for _s, _n in COINS.items():
+    if _s in rows:
+        try:
+            _rp = load_rp(_n)
+        except Exception:
+            _rp = None
+        VAL[_n] = VLv.state(_n, rows[_s][0], _rp)
+if any(VAL.values()):
+    tab_info.caption("가치 구간 (MVRV = 어제 종가 ÷ 실현가) · " + " · ".join(f"{n_} {s_['mvrv']:.2f} (실현가 {s_['rp']:,.0f}, {s_['src']})" for n_, s_ in VAL.items() if s_)
+                     + (" — 숏 줄임·가치 롱에 반영" if VALUE else " — 표시만 (설정에서 켤 수 있음)"))
 tab_info.caption(f"반감기 사이클: {CYS['halving']} 반감기 뒤 {CYS['days']}일 · {CYS['name']} · 다음 반감기 {CYS['next']} 무렵 · 이 국면 앱 역사 샤프 {CYv.SHARPE[CYS['phase']]:.2f}"
                  + " — 표시만 (국면별 크기 조절은 교차 검토에서 기각)")
 _fg = fear_greed()
@@ -549,7 +572,8 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     trl = v.get("trail") if TRAIL else None
     tfx = (lambda raw, price=None: TL.factor(trl, float(np.sign(raw)), price)) if trl else (lambda raw, price=None: 1.0)
     _raw = k * (wt * v["pos"] * fx(v["pos"]) * wf * wvf(v["pos"]) + sp + tp)
-    notional = _raw * tfx(_raw)
+    vs = VAL.get(nm) if VALUE else None                                   # 가치 구간 보정 (깊은 바닥: 숏 줄임 + 작은 롱)
+    notional = VLv.adjust(_raw * tfx(_raw), k, vs)
     px = live_px(sym); last = px[0] if px else v["close"]
     stp = STEP[sym]; dq = max(0, -int(np.floor(np.log10(stp))))
     q_now = qty(notional, last, stp); has = q_now != 0
@@ -569,11 +593,11 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     if WAVE: T = WL.split_rows(T, v.get("wave"))
     if trl: T = TL.split_rows(T, trl)
     raw_of = lambda r: k * (wt * r["pos"] * fx(r["pos"]) * wfx(r) * wvr(r) + sp + tp_next)
-    tgt_of = lambda r: raw_of(r) * tfx(raw_of(r), CL.mid(r))
+    tgt_of = lambda r: VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs)
     up = dn = None
     # 기준 포지션: 내 입력 또는 '직전 마감 목표를 그대로 따랐다'
     _rawp = k * (wt * v["pos_prev"] * fx(v["pos_prev"]) * CL.factor(v.get("er_prev") if WP else None) * (WL.factor(v.get("wave_prev"), float(np.sign(v["pos_prev"]))) if WAVE else 1.0) + sp + tp)
-    q_prev = qty(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), last, stp)
+    q_prev = qty(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs), last, stp)
     def app_entry(q):
         for st_ in (v.get("trail"), v.get("trail_prev")):
             if st_ and st_.get("dir") and np.sign(q) == st_["dir"]: return st_["c0"], st_["t0"]
@@ -677,6 +701,12 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         _exc = chip(f"거래소 30일 {'순유출' if OCH[nm]['pct30'] < 0 else '순입금'} {_oz:+.1f}σ" + (f" → {'롱' if exs > 0 else '숏'} 쪽 +{abs(k * exs):,.0f}" if (EXCH and abs(k * exs) >= 0.5) else ""), _oz if abs(_oz) >= 0.5 else 0)
         if EXCH: chips += _exc
         else: more += _exc
+    if VAL.get(nm):
+        _vs = VAL[nm]
+        _vc = chip((f"가치 {VLv.label(_vs)}" + (f" → 롱 +{k * _vs['vl']:,.0f}" if k * _vs["vl"] >= 0.5 else "")) if VALUE
+                   else f"MVRV {_vs['mvrv']:.2f} · 실현가 {_vs['rp']:,.0f}" + (" (깊은 바닥)" if _vs["mvrv"] < 0.8 else " (실현가 아래)" if _vs["mvrv"] < 1 else ""), 1 if (VALUE and _vs["kv"] < 1) else 0)
+        if VALUE and _vs["kv"] < 1: chips += _vc
+        else: more += _vc
     if FLW and nm in FLW:
         import flow_live as FLv
         _sc = FLW[nm]["score"]
@@ -795,6 +825,47 @@ try:
                            "한두 달 성적으로 방법을 바꾸지 마세요.")
 except Exception:
     pass
+
+with tab_info.expander("△ 상황별 방법 고르기 — 차트 파악 뒤 골라 쓰면 더 버나 (12-07)", expanded=False):
+    st.markdown("""
+**방법 10개** (앱 기본 · 스트리머 EMA ½/끔/1.3배/단독 · 가치 보정 · 깊은 바닥 숏 끔 · 실현가 아래 숏 ½ · 과열 롱 ½ · MVRV 단독)
+× **상황** (일봉 EMA 추세 · 변동성 · MVRV · 1년 고점 대비 낙폭과 그 조합). 2018-07~2026-12, 전환 수수료 포함, 기준 = 앱 그대로 샤프 1.92.
+
+| 상황 나누기 | 지나고 보니 최고 (실전 불가) | 그때까지 자료로 고르기 (실전) | 앞 5년 1등이 뒤 5년에도 좋음 |
+|---|---|---|---|
+| 추세 (상승·하락·혼조) | 2.01 | **2.01** | 5/6 |
+| 추세 × 변동성 | 2.19 | 1.96~2.06 (설정 따라 통과·기각) | 7/12 |
+| 추세 × MVRV | 2.10 | 1.81 | 7/11 |
+| 추세 × 변동성 × MVRV | **2.29** | **1.91** | 7/13 (동전 던지기) |
+| 최근 90일 잘한 방법 따라가기 | | 1.60 (최악) | |
+| 방법 10개 평균 섞기 | | 1.97 (낙폭 −12→−9%, 수익 31→24%) | |
+
+- **잘게 나눌수록 '지나고 보니'는 좋아지고 실전은 나빠짐** — 칸마다 표본이 적어 우연히 좋았던 방법을 고르게 됨.
+- **이어지는 것은 하나**: 뚜렷한 상승추세(일봉 EMA 묶음 ≥ 3)에서 앱과 같은 방향이면 크기 키우기 (두 코인·앞뒤 모두). 그래도 전체 +0.09 → 엄격 기준 미달, 관찰.
+- 앱은 이미 엄격 기준을 통과한 '상황별 조절'만 씀: 흐름 정렬(주·일·4H), 파동 국면 1.5배/½, 추적 부분익절, 돈의 흐름.
+- 사람이 하기 쉬운 '최근에 잘 맞던 방법으로 갈아타기'가 가장 손해 (1.92 → 1.60, 최근 1년 −0.10).
+""")
+
+with tab_info.expander("△ 가치 구간 — '실현가·CVDD 아래 = 바닥' 검증과 방향 정확도 (12-07)", expanded=False):
+    st.markdown("""
+**질문**: 실현가(모든 코인의 평균 매입가)·CVDD(장기 보유자 기준 바닥선) 아래면 사도 되나? 레버리지면 죽나? 앱 방향을 더 맞힐 수 있나?
+MVRV = 가격 ÷ 실현가 (코인메트릭스 실측, BTC 2011~ · ETH 2016~). CVDD는 지금 실현가의 약 0.98배라 'MVRV 0.8 아래'가 과거 CVDD 바닥 깊이에 가까움.
+
+| 그날 샀다면 | 사건 | 그 뒤 더 빠짐 (중앙 · 최악) | 90일 뒤 플러스 | 1년 뒤 플러스 (중앙) |
+|---|---|---|---|---|
+| 실현가 처음 깬 날 | 14 | −33% · −80% | 36% | 50% (+4%) |
+| MVRV 0.8 처음 아래 | 8 | −19% · −72% | 75% | 88% (+88%) |
+
+- **스트리머 말이 맞음**: 장기로는 사는 구간이지만 산 뒤에도 평균 20~30% 더 빠짐 → 레버리지 롱은 청산 위험 (버틴 레버리지 중앙 2~5배, 최악 1.3배). 단 깊은 바닥 사건은 8개뿐 (1년 뒤 플러스 7/8, 신뢰구간 약 53~98%).
+- **앱 방향 적중률**: 다음 4시간 50.5% · 1주 53% · 1달 53~55%. 앱은 '자주 맞히기'가 아니라 '맞을 때 크게'로 법 → 적중률만 올리는 필터는 손해.
+  스트리머 차트 세팅(EMA 7·25·50·200, VWMA 100) 반대면 쉬기: 적중률 52.7→54.0% ↑ · 샤프 2.13→1.94 ↓ (기각). 일봉 EMA200 필터 1.92, VWMA100 1.87 (기각).
+- **구간별 앱 숏**: 깊은 바닥(<0.8) BTC −1.0%/년 · ETH +0.3%/년. 실현가 바로 아래(0.8~1)는 +1.7 · +4.2%/년 → 폭락이 이어지는 구간이라 '실현가 아래면 숏 끔'은 손해 (샤프 2.09).
+- **보정 시험 (설정, 기본 꺼짐)**: MVRV 0.95→0.65 사이에서 숏을 1→0, 그만큼 작은 롱(앱 보통 크기 ¼). 샤프 2.13→2.19, 모든 조각 나빠지지 않음 · 배율 3 연 +126→+125%, 낙폭 −35→−34%.
+- **교차 검토로 깎인 것**: 개선 대부분이 구간에 떨어진 뒤 1~3일 반등에서 나옴. 반영이 하루 늦으면 +0.04, 0.8 계단형은 +0.106→+0.015로 무너짐. 가장 좋은 날 10일을 빼면 거의 0.
+  가격 ÷ 아주 느린 평균으로도 같은 효과 → 온체인만의 정보는 입증 안 됨. **방향을 더 맞히는 게 아니라 흔들림만 조금 줄임** → 엄격 기준 미달, 표시만.
+- **손해 보는 경우**: ETH 2018~19 같은 긴 하락장 (배율 3 기준 2018 −17%p · 2019 −37%p). 이득은 2020·2022·2025·2026 같은 V자 바닥.
+- **결론**: 바닥 구간은 '현물로 천천히 모으는 자리'(레버리지 없이)로는 근거가 있지만, 4시간 선물 방향을 더 맞히는 재료는 아님. 선물은 앱 신호 + 낙폭 바닥 배율 그대로.
+""")
 
 with tab_info.expander("△ 최적 배율 — 낙폭 바닥 규칙 (12-04)", expanded=False):
     st.markdown("""
