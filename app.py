@@ -26,7 +26,7 @@ LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명�
 
 with st.expander("△ 설정", expanded=False):
     c1, c2 = st.columns(2)
-    equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, 80.0, 10.0, key="equity")
+    equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, 1500.0, 10.0, key="equity")
     bmode = c2.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
     if bmode.startswith("자동"):
         b1, b2, b3 = st.columns(3)
@@ -207,11 +207,27 @@ def live_px(symbol: str):
 STEP = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}   # 비트겟 최소 주문 단위(수량)
 
 
+MIN_TARGET = 0.5   # 이보다 작은 목표(USDT)만 '방향 없음' → 관망
+SIZE_FLOOR = 0.25  # 약한 신호의 수익 극대화 크기 = 앱 보통 크기의 ¼ (12-10 검증: ¼까지는 같은 낙폭 연수익 그대로, ½부터 줄어듦)
+TYP_POS = {"BTCUSDT": 0.1402, "ETHUSDT": 0.1024}   # 앱 보통 포지션 크기 (|pos| 중앙, 2016~2026)
+
+
+def sfloor(notional: float, k: float, sym: str) -> float:
+    """방향은 있는데 목표가 보통 크기의 ¼보다 작으면 ¼로 올림 (관망으로 거르지 않음). 0.5 USDT 미만은 방향 없음."""
+    if abs(notional) < MIN_TARGET:
+        return 0.0
+    return float(np.sign(notional) * max(abs(notional), SIZE_FLOOR * TYP_POS.get(sym, 0.12) * k))
+
+
 def qty(notional: float, price: float, step: float) -> float:
-    """주문 가능한 수량(부호 포함): 거래소 단위로 반올림, 5 USDT 미만이면 0."""
+    """주문 가능한 수량(부호 포함): 거래소 단위로 반올림. 거래소 최소 주문(5 USDT·최소 단위)보다 작으면 그 최소로
+    (자본이 아주 작을 때만 해당 — 보통은 sfloor가 먼저 ¼ 크기로 올림). 목표가 0.5 USDT 미만일 때만 0."""
     notional = float(np.clip(notional, -NCAP, NCAP)) if "NCAP" in globals() else notional
+    if abs(notional) < MIN_TARGET:
+        return 0.0
     q = round(abs(notional) / price / step) * step
-    return 0.0 if q * price < MIN_NOTIONAL else float(np.sign(notional) * q)
+    q_min = max(step, np.ceil(MIN_NOTIONAL / price / step - 1e-9) * step)
+    return float(np.sign(notional) * round(max(q, q_min) / step) * step)
 
 
 def todo(cur: float, tgt: float, price: float, step: float, nm: str) -> str:
@@ -590,7 +606,8 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     _raw = k * (wt * v["pos"] * fx(v["pos"]) * wf * wvf(v["pos"]) + sp + tp)
     vs = VAL.get(nm) if VALUE else None                                  # 가치 구간 보정 (깊은 바닥: 숏 줄임 + 작은 롱)
     bsl = k * BOTS[nm]["sleeve"] if (BOT and BOTS.get(nm)) else 0.0       # 바닥 확인 롱 몫 (시험)
-    notional = VLv.adjust(_raw * tfx(_raw), k, vs) + bsl
+    notional0 = VLv.adjust(_raw * tfx(_raw), k, vs) + bsl
+    notional = sfloor(notional0, k, sym)                                  # 약한 신호도 거르지 않고 수익 극대화 크기(보통의 ¼)까지
     px = live_px(sym); last = px[0] if px else v["close"]
     stp = STEP[sym]; dq = max(0, -int(np.floor(np.log10(stp))))
     q_now = qty(notional, last, stp); has = q_now != 0
@@ -602,19 +619,19 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     if has and px:
         ent = px[2] if q_now < 0 else px[1]
         entry = (f"{'매도1호가' if q_now < 0 else '매수1호가'} {ent:,.{pf}f} 지정가" if MAKER else "시장가") + f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT"
-    elif abs(notional) > 0.5:
-        entry = f"목표 {abs(notional):.0f} USDT < 최소 {stp} {nm}(약 {stp*last:,.0f} USDT) → 관망"
+        if abs(notional) > 1.01 * abs(notional0):
+            entry += f" · 신호 약함 → 수익 극대화 크기(보통의 ¼)로 올림 ({abs(notional0):,.0f}→{abs(notional):,.0f} USDT)"
     tab_info.markdown(f"**△ {nm} 참고**")
     # 다음 마감 기준 가장 가까운 '할 일이 생기는' 가격 (위·아래)
     T = CL.split_rows(v["trig"], ers) if ers else v["trig"]
     if WAVE: T = WL.split_rows(T, v.get("wave"))
     if trl: T = TL.split_rows(T, trl)
     raw_of = lambda r: k * (wt * r["pos"] * fx(r["pos"]) * wfx(r) * wvr(r) + sp + tp_next)
-    tgt_of = lambda r: VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs) + bsl
+    tgt_of = lambda r: sfloor(VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs) + bsl, k, sym)
     up = dn = None
     # 기준 포지션: 내 입력 또는 '직전 마감 목표를 그대로 따랐다'
     _rawp = k * (wt * v["pos_prev"] * fx(v["pos_prev"]) * CL.factor(v.get("er_prev") if WP else None) * (WL.factor(v.get("wave_prev"), float(np.sign(v["pos_prev"]))) if WAVE else 1.0) + sp + tp)
-    q_prev = qty(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs) + bsl, last, stp)
+    q_prev = qty(sfloor(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs) + bsl, k, sym), last, stp)
     def app_entry(q):
         for st_ in (v.get("trail"), v.get("trail_prev")):
             if st_ and st_.get("dir") and np.sign(q) == st_["dir"]: return st_["c0"], st_["t0"]
