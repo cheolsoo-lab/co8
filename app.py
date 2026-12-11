@@ -24,9 +24,62 @@ JCOLS = ["date", "symbol", "side", "entry", "exit", "qty", "pnl_usdt", "note"]
 MIN_NOTIONAL = 5.0
 LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명목'이 결정, 레버리지는 증거금만 줄임
 
+# ── 내 실전 포지션·자본 저장 (12-11): 서버 파일 + 주소창 두 곳에 저장, 더 최근 값을 씀 ──
+import time as _time
+from pathlib import Path as _Path
+POS_FILE = _Path(__file__).with_name("my_pos.json")
+POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True,
+               "BTCUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},
+               "ETHUSDT": {"dir": "숏", "q": 0.18, "e": 1472.83}}
+
+
+def _pos_load() -> dict:
+    s = json.loads(json.dumps(POS_DEFAULT)); cands = []
+    try:
+        cands.append(json.loads(POS_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+    try:
+        _q = st.query_params.get("pos")
+        if _q: cands.append(json.loads(_q))
+    except Exception:
+        pass
+    for c_ in sorted(cands, key=lambda d: float(d.get("ts", 0) or 0)):
+        if float(c_.get("ts", 0) or 0) <= 0: continue
+        for k_, v_ in c_.items():
+            if k_ in s: s[k_] = v_
+    return s
+
+
+def _pos_save(s: dict) -> dict:
+    s = dict(s); s["ts"] = _time.time()
+    try:
+        POS_FILE.write_text(json.dumps(s, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        st.query_params["pos"] = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        pass
+    return s
+
+
+if "POS" not in st.session_state:
+    st.session_state.POS = _pos_load()
+    _P0 = st.session_state.POS
+    st.session_state.setdefault("equity", float(_P0.get("equity", 2000.0)))
+    st.session_state.setdefault("pos_on", bool(_P0.get("on", True)))
+    for _s, _v in _P0.items():
+        if isinstance(_v, dict):
+            st.session_state.setdefault(f"pd_{_s}", _v.get("dir", "없음")); st.session_state.setdefault(f"pq_{_s}", float(_v.get("q", 0) or 0)); st.session_state.setdefault(f"pe_{_s}", float(_v.get("e", 0) or 0))
+_pend = st.session_state.pop("_pos_pending", None)       # '카드대로 체결함' 누른 뒤 다음 실행에서 입력칸에 반영
+if _pend:
+    for _s, _v in _pend.items():
+        st.session_state[f"pd_{_s}"] = _v["dir"]; st.session_state[f"pq_{_s}"] = float(_v["q"]); st.session_state[f"pe_{_s}"] = float(_v["e"])
+
 with st.expander("△ 설정", expanded=False):
     c1, c2 = st.columns(2)
-    equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, 1500.0, 10.0, key="equity")
+    equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="equity")
     bmode = c2.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
     if bmode.startswith("자동"):
         b1, b2, b3 = st.columns(3)
@@ -59,24 +112,6 @@ with st.expander("△ 설정", expanded=False):
             return float(_qp.get(k_, 0) or 0)
         except Exception:
             return 0.0
-    my_on = st.checkbox("내 실제 포지션 입력 (선택) — 넣으면 '지금 할 일'과 익절·손절을 내 수량·평단 기준으로 판정 (안 넣으면 앱을 그대로 따랐다고 가정)", _qp.get("my") == "1", key="my_on")
-    MY = {}
-    if my_on:
-        _c = st.columns(4)
-        bq = _c[0].number_input("BTC 수량 (+롱 −숏)", -100.0, 100.0, _qf("bq"), 0.0001, format="%.4f", key="bq")
-        be = _c[1].number_input("BTC 평단", 0.0, 10_000_000.0, _qf("be"), 1.0, format="%.1f", key="be")
-        eq_ = _c[2].number_input("ETH 수량 (+롱 −숏)", -10000.0, 10000.0, _qf("eq"), 0.01, format="%.2f", key="eq")
-        ee = _c[3].number_input("ETH 평단", 0.0, 1_000_000.0, _qf("ee"), 0.1, format="%.2f", key="ee")
-        MY = {"BTCUSDT": (float(bq), float(be) or None), "ETHUSDT": (float(eq_), float(ee) or None)}
-        _new = {"my": "1", "bq": f"{bq:g}", "be": f"{be:g}", "eq": f"{eq_:g}", "ee": f"{ee:g}"}
-        st.caption("주소창 주소를 즐겨찾기하면 입력값이 남습니다. 수량·평단은 거래소 포지션 화면 그대로.")
-    else:
-        _new = {"my": "0"}
-    if any(_qp.get(k_) != v_ for k_, v_ in _new.items()):
-        try:
-            _qp.update(_new)
-        except Exception:
-            pass
     st.markdown("**수익판** — 이 날부터 앱대로 했다면")
     _c2 = st.columns(3)
     _today = pd.Timestamp.now(tz="Asia/Seoul").normalize()
@@ -94,6 +129,27 @@ with st.expander("△ 설정", expanded=False):
             _qp.update(_new2)
         except Exception:
             pass
+_STEP0 = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}
+_ptxt = lambda s_, n_: (f"{n_} 없음" if st.session_state.get(f"pd_{s_}", "없음") == "없음" or float(st.session_state.get(f"pq_{s_}", 0) or 0) <= 0
+                        else f"{n_} {st.session_state[f'pd_{s_}']} {float(st.session_state[f'pq_{s_}']):g} @{float(st.session_state.get(f'pe_{s_}', 0) or 0):,.2f}")
+with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for s_, n_ in COINS.items()), expanded=False):
+    pos_on = st.checkbox("내 포지션 기준으로 '지금 할 일' 계산 (끄면 앱 카드를 그대로 따랐다고 가정)", key="pos_on")
+    for _s, _n in COINS.items():
+        _c = st.columns([1.4, 1, 1])
+        _c[0].radio(f"{_n} 방향", ["없음", "롱", "숏"], horizontal=True, key=f"pd_{_s}")
+        _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
+        _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
+    st.caption("거래소 포지션 화면의 수량·평단 그대로 넣으면 저장됩니다(다시 들어와도 유지). 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
+_Pn = {"equity": float(equity), "on": bool(pos_on),
+       **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
+if any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
+    st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
+MY = {}
+if pos_on:
+    for _s in COINS:
+        _p = _Pn[_s]; _sg = {"롱": 1.0, "숏": -1.0}.get(_p["dir"], 0.0)
+        MY[_s] = (_sg * _p["q"] if _p["q"] > 0 else 0.0, (_p["e"] or None) if _sg != 0 and _p["q"] > 0 else None)
+
 SWING = mode.startswith("스윙")
 MAKER = order.startswith("지정가")
 MTF = bool(mtf_on)
@@ -649,6 +705,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         ktxt += " · 최고점 대비 2ATR 되돌림"
     # 진입 뒤 평단 (다음 마감 판정용)
     if mine is not None and mine[1] and np.sign(mine[0]) == np.sign(q_now): e_now, e_src = mine[1], "내 평단"
+    elif mine is not None: e_now, e_src = last, "지금 가격"                 # 내 포지션 기준: 새로 들어가면 지금 가격이 평단
     else:
         e_now, _t0 = app_entry(q_now); e_src = "앱 기준 평단"
         if e_now is None: e_now, e_src = last, "지금 가격"
@@ -792,6 +849,21 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
             st.toast(f"{nm} {KNAME.get(kind, kind)} — {ktxt}. 규칙대로 수익을 챙길 차례입니다.")
     with badge_cols[i_c]:
         st.markdown(badge(nm, f"${last:,.{pf}f}", word, strength, qline, action, sub, preview, lines, chips, entry if kind not in ("유지", "관망") or (not has and abs(notional) > 0.5) else ""), unsafe_allow_html=True)
+        if mine is not None and abs(q_now - ref_q) > stp / 2:            # 카드대로 주문했으면 한 번 눌러 내 포지션 갱신
+            _buy = q_now - ref_q > 0
+            _fill = (px[1] if _buy else px[2]) if (px and MAKER) else last
+            if q_now == 0:
+                _np = {"dir": "없음", "q": 0.0, "e": 0.0}
+            elif ref_q == 0 or np.sign(ref_q) != np.sign(q_now) or not ref_e:
+                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": round(float(_fill), 2)}
+            elif abs(q_now) > abs(ref_q):                                 # 추가 → 가중 평균
+                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": round(float((abs(ref_q) * ref_e + (abs(q_now) - abs(ref_q)) * _fill) / abs(q_now)), 2)}
+            else:                                                         # 줄이기 → 평단 그대로
+                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": float(ref_e)}
+            _lbl = "포지션 없음" if _np["dir"] == "없음" else f"{_np['dir']} {_np['q']:.{dq}f} @{_np['e']:,.{pf}f}"
+            if st.button(f"카드대로 체결함 → 내 포지션 {_lbl}로 저장", key=f"fill_{sym}", help="체결가는 지금 호가로 계산 — 실제 체결 평단과 다르면 위 '내 실전 포지션'에서 고치면 됩니다"):
+                st.session_state["_pos_pending"] = {sym: _np}
+                st.rerun()
     if mood:
         tab_info.markdown(f'<div style="font-size:0.85rem;color:#4b5563;line-height:1.5">{mood}</div>', unsafe_allow_html=True)
     tb = []; seg = []
