@@ -161,7 +161,7 @@ with st.expander("△ 설정", expanded=False):
     equity = float(st.session_state["equity"])
     if bmode.startswith("자동"):
         peak = float(st.session_state.get("peak", equity)); dep_pk = float(st.session_state.get("dep_pk", 0.0))
-        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="처음 2~3달은 3 → △ 내 수익의 실전 검증판이 '통과'면 6")
+        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="처음 2~3달은 3 → △ 내 수익의 실전 검증판이 '통과'면 5 (12-14 파동 2배/¼ 뒤엔 5가 6보다 50억 확률·하위 10% 모두 나음)")
         _base = max(equity - dep_pk, 0.0); peak = max(peak, _base); dd_now = 1 - _base / peak if peak > 0 else 0.0
         mult = round(float(mmax * np.clip((1 - dd_now - 0.5) / (0.5 * max(1 - dd_now, 1e-9)), 0, 1)), 1)
         st.caption(("지금이 고점" if dd_now < 0.005 else f"고점 대비 −{dd_now:.0%}") + f" → **이번 배율 {mult:g}** (최대 {mmax:g} · 고점에서 최대, −20%면 {mmax * 0.75:.1f}, −40%면 {mmax / 3:.1f}, −50%면 0 · 같은 규칙: 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반)")
@@ -180,7 +180,7 @@ with st.expander("△ 설정", expanded=False):
     val_on = st.checkbox("가치 구간 보정 (시험 · 엄격 기준 미달) — 온체인 MVRV(가격÷실현가) 0.95 아래부터 숏을 줄여 0.65 아래면 숏 끄고 작은 롱 · 샤프 2.13→2.19 (하루 늦으면 +0.04) · 방향을 더 맞히는 게 아니라 흔들림만 조금 줄임 · ETH 2018~19 같은 긴 하락장에선 손해", False, key="val_on")
     bot_on = st.checkbox("바닥 확인 롱 (시험 · 엄격 기준 미달) — MVRV<1·200일선 아래에서 '높은 저점 + 25일선 회복'이 뜨면 롱 1몫 덧댐(앱 숏은 그대로, 직전 20일 최저 아래 손절) · 샤프 2.13→2.20, 2022~26 1.71→1.74, 배율 3 연 +126→+143%", False, key="bot_on")
     trail_on = st.checkbox("추적 부분익절 (기본·권장) — 방향 시작 뒤 유리하게 2ATR 이상 갔다가 최고점에서 2ATR 되돌리면 절반 익절 · 비트겟 2022-08~ 샤프 1.95→2.15, 낙폭 −16%→−12% (같은 배율이면 연 수익은 조금 줄고, 같은 낙폭이면 성장 ↑)", True, key="trail_on")
-    wave_on = st.checkbox("파동 국면 크기 (기본·권장) — 중파동이 높은 저점(2파)·4파 확인 뒤 새로 시작하면 그 방향 1.5배·반대 ½ · 11년 샤프 1.89→2.04, 비트겟 5년 1.36→1.55", True, key="wave_on")
+    wave_on = st.checkbox("파동 국면 크기 (기본·권장) — 중파동이 높은 저점(2파)·4파 확인 뒤 새로 시작하면 그 방향 2배·반대 ¼ (12-14: 1.5배·½에서 강화) · 11년 샤프 1.89→2.04, 비트겟 5년 1.36→1.55", True, key="wave_on")
     mode = st.radio("매매 방식 (하나만 고르기 — 둘은 보는 기간이 달라 서로 다른 말을 할 수 있음)",
                     ["4시간 추세 — 롱·숏 모두 (기본·권장, 낙폭 작음)", "스윙 — 길게 먹기 (롱만, 최근 5년 성적 약함, 낙폭 큼)"], key="mode")
     _qp = st.query_params
@@ -881,15 +881,16 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
             if tdi:
                 mood = f"{TD.label(code).replace(' · ', '·')} · 4주 내 전환 {tdi['flip']:.0%}<br>" + mood
     wv = v.get("wave")
+    _WDN = {0.25: "¼", 0.5: "½"}.get(float(WL.DN), f"{WL.DN:g}배")
     if wv and "label" in wv:
         _a = lambda x: "▲" if x > 0 else ("▼" if x < 0 else "―")
         _lab = (wv["label"].replace("완성", "끝").replace(" (0-3)", "").replace(" (0-4 유효)", "").replace("·", " ")
                 .replace(" (높은 저점)", "(높은 저점)" if wv["dir"] > 0 else "(낮은 고점)"))
         _txt = f"파동 소{_a(wv['dirs'][2.0])} 중{_a(wv['dirs'][4.0])} 대{_a(wv['dirs'][8.0])} · 중파동 {_lab}"
         if wv.get("active"):
-            _txt += f" → {'롱' if wv['dir'] > 0 else '숏'} 1.5배 · {wv['stop']:,.0f} {'아래' if wv['dir'] > 0 else '위'}면 해제" if WAVE else " (설정에서 켜야 반영)"
+            _txt += f" → {'롱' if wv['dir'] > 0 else '숏'} {WL.UP:g}배 · 반대 {_WDN} · {wv['stop']:,.0f} {'아래' if wv['dir'] > 0 else '위'}면 해제" if WAVE else " (설정에서 켜야 반영)"
         mood += ("<br>" if mood else "") + _txt
-        _wc = chip(f"파동 {_lab}" + (f" → {'롱' if wv['dir'] > 0 else '숏'} 1.5배" if (wv.get("active") and WAVE) else ""), wv["dir"] if wv.get("active") else 0)
+        _wc = chip(f"파동 {_lab}" + (f" → {'롱' if wv['dir'] > 0 else '숏'} {WL.UP:g}배" if (wv.get("active") and WAVE) else ""), wv["dir"] if wv.get("active") else 0)
         if wv.get("active") and WAVE: chips += _wc
         else: more += _wc
     case = ""
@@ -1040,7 +1041,7 @@ try:
             st.dataframe(pd.DataFrame(_rows), hide_index=True, width="stretch")
             _a = _cert.get(f"asym|{'메이커' if MAKER else '테이커'}", {})
             if _a:
-                st.caption(f"{'비트겟 ' + _cert['period'] + ' (돈의 흐름 자료가 있는 기간, 좋았던 시기라 낙관적일 수 있음)' if 'period' in _cert else '5년'} BTC·ETH 실제 손익을 30일 단위로 섞어 4천 번 다시 뽑은 결과(펀딩비 반영). 한 달은 동전 던지기에 가깝고 시간이 갈수록 확실해짐. "
+                st.caption(f"{'비트겟 ' + _cert['period'] + ' (돈의 흐름 자료가 있는 기간, 좋았던 시기라 낙관적일 수 있음)' if 'period' in _cert else '5년'} BTC·ETH 실제 손익을 30일 단위로 섞어 4천 번 다시 뽑은 결과(펀딩비 반영){' · 파동 2배/¼ 반영해 12-14에 다시 계산' if 'wave' in _cert else ''}. 한 달은 동전 던지기에 가깝고 시간이 갈수록 확실해짐. "
                            f"방향 적중률은 약 50%지만 맞을 때 더 크게 먹어서 수익이 남 (이긴 달 {_a['mon_win']:.0%}, 평균 {_a['mon_avg_w']:+.1%} / 진 달 평균 {_a['mon_avg_l']:+.1%}). "
                            "한두 달 성적으로 방법을 바꾸지 마세요.")
 except Exception:
@@ -1072,6 +1073,45 @@ with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대�
 - 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
 """)
 
+with tab_info.expander("△ 흐름 정렬·파동·작은 변화 폭 재검토 — 52가지 (12-14)", expanded=False):
+    st.markdown("""
+**결론**: 파동만 바꿈 — **같은 방향 1.5배 → 2배 · 반대 ½ → ¼**. 흐름 정렬(1.5 · 1 · ½)과 작은 변화 폭(0.175)은 그대로.
+
+| 묶음 | 시험 | 결과 | 판정 |
+|---|---|---|---|
+| 흐름 정렬 | 모두 반대 쪽 1~2배 × 모두 같음 쪽 ¼~1 (20가지) | 앞(~2021) 좋은 것은 뒤(2022~)에서 나쁨 (순위 상관 −0.96), 앞·뒤 모두 나은 것 0개 | 유지 |
+| 작은 변화 폭 | 0.10~0.30 (7가지) + 변동성 비례 (5가지) | 0.225만 +3.5%p, 바로 옆 0.20·0.25는 0 근처 → 외톨이 봉우리 = 잡음 · 비례형은 더 나쁨 | 0.175 유지 |
+| 파동 | 같은 쪽 1~2배 × 반대 쪽 ¼~1 (20가지) | 강할수록 좋아지는 방향이 앞·뒤에서 같음 (순위 상관 +0.81) | **강화** |
+
+**파동 후보** (같은 위험으로 맞춘 연 로그성장 차 · 2016~2026 · 엔진은 배포 앱과 같음)
+
+| 같은 쪽 / 반대 쪽 | 같은 위험 차 | 앞 / 뒤 | 이긴 해 | t | 배율 3 연수익 · 최대 낙폭 |
+|---|---|---|---|---|---|
+| 1.5배 / ½ (전) | — | — | — | — | +127% · −32% |
+| 1.75배 / ¼ | +1.6%p | +0.8 / +2.6 | 8/11 | 1.59 | +153% · −32% |
+| **2배 / ¼ (지금)** | **+2.4%p** | +0.6 / +4.3 | 8/11 | 1.43 | **+180% · −33%** |
+| 2.5배 / ¼ | +3.1%p | | 7/11 | 1.17 | +238% · −34% |
+| 3배 / ¼ | +3.3%p | | 7/11 | 0.99 | +303% · −38% |
+
+- 2배/¼ 확인: BTC만·ETH만·비용 2배·한 봉 늦게 모두 앞·뒤 + · 해마다 '그때까지 자료로 고르기' 8년 +19%p, 6/8년 승 (대부분 2배/¼를 고름) · 같은 위험 기준 최대 낙폭 −32% → −27%, 가장 나쁜 해 −5% → −1%.
+- 2.5배 이상은 흔들림만 크게 늘고 t가 떨어짐 → 2배에서 멈춤.
+- **주의 ①** 52가지 전체 다중 검정(SPA) p = 0.56 → 통계로 확정된 개선은 아님. 채택 근거는 방향이 일정하고 코인·비용·지연·해마다 고르기에서 모두 + 라는 점.
+- **주의 ②** 같은 배율이면 노출이 약 1.2배 → 수익도 낙폭도 커짐. 비트겟 2022-08~ 기간(대략 계산) 배율 3: 연 +185% → +247%, 최대 낙폭 −33% → −38%, 샤프 1.92 → 1.93. 목표 계획·확실성 표도 새 값으로 다시 계산함 (같은 계산법으로 비교하면 배율 3·1년 중 −30% 낙폭 겪을 확률 44% → 61%).
+- 작은 변화는 두 단계로 거름: 신호 단계 0.175 (위 시험) + 주문 단계 30% 허용 폭 (12-13 시험, 아래 펼침).
+
+**검증 뒤 최대 배율 6 → 5** (낙폭 바닥 규칙 · 2,000 USDT · 월 10만원 · 2032년 말 50억 · 비트겟 2022-08~ 손익 30일 덩어리 3천 경로 · 세금 반영)
+
+| 최대 배율 | 50억 확률 | 중앙 | 나쁜 10% | 도중 낙폭 중앙 |
+|---|---|---|---|---|
+| 6 (전 파동) | 56% | 78억 | 1.4억 | −46% |
+| 4.5 | 60% | 96억 | 3.5억 | −43% |
+| **5** | **62%** | 124억 | 2.3억 | −45% |
+| 6 | 56% | 93억 | 0.2억 | −48% |
+
+- 새 파동은 같은 배율에서 노출이 약 1.2배 → 예전 6과 같은 위험은 약 5. 6은 확률이 그대로이고 나쁜 10%가 크게 나빠짐 → 검증 통과 뒤 목표를 5로 낮춤. 지금 3에서는 2032년 50억 확률 10% → 28% (월 10만원).
+- 평균 수익이 절반만 남는 세계에서는 어느 배율이든 1% 안팎 — 실전 검증판이 중요한 이유는 그대로.
+""")
+
 with tab_info.expander("△ 실전 보완 — 미체결·자본 갱신·배율 규칙 (12-14)", expanded=False):
     st.markdown("""
 **① 지정가가 안 채워지면** (주문의 25%가 30분 안에 안 채워진다고 가정 · 연수익)
@@ -1092,7 +1132,7 @@ with tab_info.expander("△ 실전 보완 — 미체결·자본 갱신·배율 �
 | + 고점을 12달만 기억 | 63% · 112억 · −57% | 2% · 0.5억 · −80% | 0% · **−94%** |
 
 - 약점: 우위가 약하면 낙폭 −50% 근처에서 배율이 0에 가까워져 회복이 거의 안 됨(잠김).
-- 보완안은 좋은 세계에서 더 벌지만 **우위가 없을 때 −79~−94%** → 채택 안 함. 대신 실전 검증판을 통과해야만 6으로 올리는 것으로 막음.
+- 보완안은 좋은 세계에서 더 벌지만 **우위가 없을 때 −79~−94%** → 채택 안 함. 대신 실전 검증판을 통과해야만 올리는 것으로 막음 (파동 2배/¼ 뒤 목표는 최대 5 — 아래 흐름 정렬·파동 재검토 펼침).
 
 **④ 저장값 확인**: 저장이 없거나 즐겨찾기 주소의 12시간 넘은 값이면 '보류' → 비트겟과 맞추고 버튼을 눌러야 지시가 나옴 (서버가 다시 켜질 때 옛 포지션 기준 지시 방지).
 """)
@@ -1354,7 +1394,7 @@ with tab_info.expander("△ 상황별 방법 고르기 — 차트 파악 뒤 골
 
 - **잘게 나눌수록 '지나고 보니'는 좋아지고 실전은 나빠짐** — 칸마다 표본이 적어 우연히 좋았던 방법을 고르게 됨.
 - **이어지는 것은 하나**: 뚜렷한 상승추세(일봉 EMA 묶음 ≥ 3)에서 앱과 같은 방향이면 크기 키우기 (두 코인·앞뒤 모두). 그래도 전체 +0.09 → 엄격 기준 미달, 관찰.
-- 앱은 이미 엄격 기준을 통과한 '상황별 조절'만 씀: 흐름 정렬(주·일·4H), 파동 국면 1.5배/½, 추적 부분익절, 돈의 흐름.
+- 앱은 이미 엄격 기준을 통과한 '상황별 조절'만 씀: 흐름 정렬(주·일·4H), 파동 국면 2배/¼ (12-14 강화, 전엔 1.5배/½), 추적 부분익절, 돈의 흐름.
 - 사람이 하기 쉬운 '최근에 잘 맞던 방법으로 갈아타기'가 가장 손해 (1.92 → 1.60, 최근 1년 −0.10).
 """)
 
@@ -2191,7 +2231,7 @@ def _sim(P, t, cap, mon, m):
 with tab_gain:
     # ── △ 실전 검증판 (12-13): 같은 기간 앱 기록과 실제 계좌를 나란히 → 최대 배율 6 판정 (입력칸은 계산이 실패해도 그려지게 try 밖) ──
     VF_M = 3.0                                             # 검증 기간 규칙 배율 (최대 3) — 지금 배율로 다시 계산하면 6으로 올린 뒤 판정이 뒤집힘
-    st.markdown("**△ 실전 검증판 — 최대 배율 6으로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
+    st.markdown("**△ 실전 검증판 — 최대 배율 5로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
     _v = st.columns(4)
     _now_k = pd.Timestamp.now(tz="Asia/Seoul"); _today_d = _now_k.date(); _vmin = (_now_k - pd.Timedelta(days=170)).date()
     if st.session_state.get("vf_sd") and st.session_state["vf_sd"] < _vmin: st.session_state["vf_sd"] = _vmin
@@ -2227,7 +2267,7 @@ with tab_gain:
             elif _r_app <= 0:
                 _vd = "앱 기록도 손실 구간 → 올릴 근거 없음, 최대 배율 3 유지 (앱이 다시 이익일 때 판정)"
             elif _ok:
-                _vd = "통과 → △ 설정에서 최대 배율 6으로 올려도 됨" if (_mx is None or _mx < 6) else "통과 · 이미 최대 6"
+                _vd = "통과 → △ 설정에서 최대 배율 5로 올려도 됨" if (_mx is None or _mx < 5) else f"통과 · 이미 최대 {_mx:g}" + (" (파동 강화 뒤엔 5 권장)" if _mx > 5 else "")
             else:
                 _vd = "미달 → 최대 배율 3 유지 · 차이 원인 확인: 시장가 체결 · 마감 뒤 늦은 체결 · 카드와 다른 수량 · 입금 입력 누락"
             st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{'#f1f7f3' if _vd.startswith('통과') else '#f8fafc'};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_vd}</b></div>", unsafe_allow_html=True)
@@ -2302,12 +2342,12 @@ with tab_gain:
                 P0 = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
                 if hasattr(PLv, "table_floor"):                                   # 실제로 쓰는 낙폭 바닥 규칙 (최대 3 = 지금 · 최대 6 = 검증 통과 뒤)
                     _pf = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table_floor)
-                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), (3.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
-                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), (3.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
+                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
+                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
                 fk = lambda u_: (f"{u_ * krw / 1e8:,.1f}억" if u_ * krw >= 1e8 else f"{u_ * krw / 1e4:,.0f}만")
                 _dl = f"월 {_dep_m:g}만원"
                 _cur = (f"바닥 {float(st.session_state.get('mmax', 3.0)):g}" if bmode.startswith("자동") else float(mult))
-                _bl = lambda b_: ("▶" if b_ == _cur else "") + ({"바닥 3": "바닥3(지금)", "바닥 6": "바닥6(검증 뒤)"}.get(b_, b_) if isinstance(b_, str) else f"고정×{b_:g}")
+                _bl = lambda b_: ("▶" if b_ == _cur else "") + ({"바닥 3": "바닥3(지금)", "바닥 5": "바닥5(검증 뒤)", "바닥 6": "바닥6"}.get(b_, b_) if isinstance(b_, str) else f"고정×{b_:g}")
                 st.dataframe(pd.DataFrame({"배율": [_bl(r_["배율"]) for r_ in PT],
                                            "입금0·그대로": [f"달성 {q_['그대로']['p']:.0%} · {fk(q_['그대로']['med'])}" for q_ in P0],
                                            f"{_dep_m:g}만·그대로": [f"달성 {r_['그대로']['p']:.0%} · {fk(r_['그대로']['med'])}" for r_ in PT],
