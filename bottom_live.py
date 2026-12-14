@@ -73,7 +73,7 @@ def label(x: dict, pf: int = 0) -> str:
         return "바닥 확인 대상 아님 (MVRV≥1 또는 200일선 위)"
     need = []
     if not x["ok_hl"]:
-        need.append(f"{x['hl_from']:%m-%d}부터 종가 {x['low_close']:,.{pf}f} 위 유지(높은 저점)")
+        need.append(f"{x['hl_from']:%m-%d}까지 종가 {x['low_close']:,.{pf}f} 위 유지 → 높은 저점")
     if not x["ok_e25"]:
         need.append(f"일봉 종가 25일선({x['e25']:,.{pf}f}) 위로")
     return "바닥 확인 대기 · " + " + ".join(need) if need else "바닥 확인 조건 충족 (25일선 넘는 날 신호)"

@@ -28,13 +28,44 @@ LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명�
 import time as _time
 from pathlib import Path as _Path
 POS_FILE = _Path(__file__).with_name("my_pos.json")
-POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True,
+POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True, "peak": 0.0, "dep_pk": 0.0, "mmax": 3.0,   # 고점·최대 배율도 저장 (12-13: 새로 열 때마다 고점이 자본으로 초기화돼 낙폭 바닥이 안 걸리던 문제)
                "BTCUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},
-               "ETHUSDT": {"dir": "숏", "q": 0.18, "e": 1472.83}}
+               "ETHUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},   # 12-13: 옛 실제 포지션을 기본값에 두면 저장이 날아갔을 때 그걸로 지시함 → 비움
+               "vf": {"sd": "2026-12-10", "sc": 2000.0, "nd": 0.0, "now": 0.0}}   # 실전 검증판: 시작일·그날 자본·그 뒤 입금−출금·지금 총자산(0=설정 자본)
+
+
+def _gist():
+    """선택: Streamlit Secrets에 GIST_TOKEN·GIST_ID가 있으면 GitHub Gist에도 저장 (재배포·서버 재시작에도 유지)."""
+    try:
+        tok, gid = st.secrets.get("GIST_TOKEN"), st.secrets.get("GIST_ID")
+    except Exception:
+        return None
+    return (tok, gid) if (tok and gid) else None
+
+
+def _gist_read():
+    g = _gist()
+    if not g: return None
+    import requests as _rq
+    r = _rq.get(f"https://api.github.com/gists/{g[1]}", headers={"Authorization": f"token {g[0]}"}, timeout=8)
+    f = r.json().get("files", {}).get("my_pos.json")
+    return json.loads(f["content"]) if f else None
+
+
+def _gist_write(s: dict):
+    g = _gist()
+    if not g: return
+    import requests as _rq
+    _rq.patch(f"https://api.github.com/gists/{g[1]}", headers={"Authorization": f"token {g[0]}"}, json={"files": {"my_pos.json": {"content": json.dumps(s, ensure_ascii=False)}}}, timeout=8)
 
 
 def _pos_load() -> dict:
     s = json.loads(json.dumps(POS_DEFAULT)); cands = []
+    try:
+        _g = _gist_read()
+        if _g: cands.append(_g)
+    except Exception:
+        pass
     try:
         cands.append(json.loads(POS_FILE.read_text(encoding="utf-8")))
     except Exception:
@@ -44,15 +75,21 @@ def _pos_load() -> dict:
         if _q: cands.append(json.loads(_q))
     except Exception:
         pass
+    s["_found"] = False
     for c_ in sorted(cands, key=lambda d: float(d.get("ts", 0) or 0)):
         if float(c_.get("ts", 0) or 0) <= 0: continue
+        s["_found"] = True
         for k_, v_ in c_.items():
             if k_ in s: s[k_] = v_
     return s
 
 
 def _pos_save(s: dict) -> dict:
-    s = dict(s); s["ts"] = _time.time()
+    s = {k_: v_ for k_, v_ in s.items() if not k_.startswith("_")}; s["ts"] = _time.time()
+    try:
+        _gist_write(s)
+    except Exception:
+        pass
     try:
         POS_FILE.write_text(json.dumps(s, ensure_ascii=False), encoding="utf-8")
     except Exception:
@@ -69,30 +106,52 @@ if "POS" not in st.session_state:
     _P0 = st.session_state.POS
     st.session_state.setdefault("equity", float(_P0.get("equity", 2000.0)))
     st.session_state.setdefault("pos_on", bool(_P0.get("on", True)))
+    st.session_state.setdefault("peak", float(_P0.get("peak") or _P0.get("equity", 2000.0)))
+    st.session_state.setdefault("dep_pk", float(_P0.get("dep_pk") or 0.0))
+    st.session_state.setdefault("mmax", float(_P0.get("mmax") or 3.0))
+    _vf0 = _P0.get("vf") or POS_DEFAULT["vf"]
+    try:
+        st.session_state.setdefault("vf_sd", pd.Timestamp(_vf0.get("sd") or "2026-12-10").date())
+    except Exception:
+        st.session_state.setdefault("vf_sd", pd.Timestamp("2026-12-10").date())
+    for _k, _d in (("sc", 2000.0), ("nd", 0.0), ("now", 0.0)):
+        st.session_state.setdefault(f"vf_{_k}", float(_vf0.get(_k, _d) or _d) if _k != "nd" else float(_vf0.get(_k, 0.0) or 0.0))
     for _s, _v in _P0.items():
-        if isinstance(_v, dict):
+        if isinstance(_v, dict) and _s in COINS:
             st.session_state.setdefault(f"pd_{_s}", _v.get("dir", "없음")); st.session_state.setdefault(f"pq_{_s}", float(_v.get("q", 0) or 0)); st.session_state.setdefault(f"pe_{_s}", float(_v.get("e", 0) or 0))
+for _k in ("peak", "dep_pk", "mmax", "vf_sd", "vf_sc", "vf_nd", "vf_now"):   # 12-13: 그 칸이 안 그려진 실행(직접 고르기·오류) 뒤에도 값이 지워지지 않게
+    if _k in st.session_state: st.session_state[_k] = st.session_state[_k]
+if not st.session_state.POS.get("_found", True):
+    st.warning("저장된 내 포지션·자본을 찾지 못했습니다 (앱을 새로 올렸거나 서버가 다시 켜지면 생김). △ 설정의 자본과 △ 내 실전 포지션을 먼저 확인하세요. "
+               "계속 유지하려면 이 주소(뒤에 ?pos=… 붙은 주소)를 즐겨찾기하거나, Streamlit Secrets에 GIST_TOKEN·GIST_ID를 넣으세요.")
 _pend = st.session_state.pop("_pos_pending", None)       # '카드대로 체결함' 누른 뒤 다음 실행에서 입력칸에 반영
 if _pend:
     for _s, _v in _pend.items():
         st.session_state[f"pd_{_s}"] = _v["dir"]; st.session_state[f"pq_{_s}"] = float(_v["q"]); st.session_state[f"pe_{_s}"] = float(_v["e"])
 
 with st.expander("△ 설정", expanded=False):
-    c1, c2 = st.columns(2)
-    equity = c1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="equity")
-    bmode = c2.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
-    if bmode.startswith("자동"):
+    _eq0 = float(st.session_state.get("equity", 2000.0)); _dp0 = float(st.session_state.get("dep_pk", 0.0) or 0.0)
+    if _eq0 - _dp0 > float(st.session_state.get("peak", _eq0) or _eq0):      # 새 고점 → 고점 = 지금 자본, 고점 뒤 입금 0
+        st.session_state["peak"] = _eq0; st.session_state["dep_pk"] = 0.0
+    bmode = st.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
+    with st.form("cap_form", border=False):            # 12-13: 자본·고점·입금을 한 번에 적용 (따로 고치면 중간에 '새 고점'으로 잘못 잡힘)
         b1, b2, b3 = st.columns(3)
-        peak = b1.number_input("계좌 고점 자본 (USDT)", 10.0, 10_000_000.0, float(equity), 10.0, key="peak", help="지금까지 가장 컸던 계좌 자본. 자본이 이보다 커지면 이 값도 올려 주세요")
-        dep_pk = b2.number_input("고점 뒤 넣은 돈 (USDT)", 0.0, 10_000_000.0, 0.0, 10.0, key="dep_pk", help="고점을 찍은 뒤 새로 입금한 금액 — 입금은 수익이 아니라서 낙폭 계산에서 뺌")
-        mmax = b3.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], value=3.0, key="mmax", help="처음 2~3달은 3 → 실제 손익이 앱 기록의 70% 이상 따라오면 6")
+        b1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="equity", help="비트겟 선물 계좌 총자산(미실현 포함)")
+        if bmode.startswith("자동"):
+            b2.number_input("계좌 고점 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="peak", help="지금까지 가장 컸던 계좌 자본 (자본이 고점을 넘으면 앱이 자동으로 올림 · 저장됨)")
+            b3.number_input("고점 뒤 넣은 돈 (USDT)", 0.0, 10_000_000.0, step=10.0, key="dep_pk", help="고점을 찍은 뒤 새로 입금한 금액 — 입금은 수익이 아니라서 낙폭 계산에서 뺌 (출금했으면 고점을 그만큼 낮추기)")
+        st.form_submit_button("자본 적용", help="입금했으면 자본과 '고점 뒤 넣은 돈'을 함께 고친 뒤 한 번에 적용")
+    equity = float(st.session_state["equity"])
+    if bmode.startswith("자동"):
+        peak = float(st.session_state.get("peak", equity)); dep_pk = float(st.session_state.get("dep_pk", 0.0))
+        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="처음 2~3달은 3 → △ 내 수익의 실전 검증판이 '통과'면 6")
         _base = max(equity - dep_pk, 0.0); peak = max(peak, _base); dd_now = 1 - _base / peak if peak > 0 else 0.0
         mult = round(float(mmax * np.clip((1 - dd_now - 0.5) / (0.5 * max(1 - dd_now, 1e-9)), 0, 1)), 1)
         st.caption(("지금이 고점" if dd_now < 0.005 else f"고점 대비 −{dd_now:.0%}") + f" → **이번 배율 {mult:g}** (최대 {mmax:g} · 고점에서 최대, −20%면 {mmax * 0.75:.1f}, −40%면 {mmax / 3:.1f}, −50%면 0 · 같은 규칙: 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반)")
     else:
-        mult = c2.select_slider("배율 (1.5 기본 · 4~6은 성장 크지만 낙폭 −45~−60%)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0], value=1.5, key="mult")
+        mult = st.select_slider("배율 (1.5 기본 · 4~6은 성장 크지만 낙폭 −45~−60%)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0], value=1.5, key="mult")
     LEV_SET, MARGIN = (3, "격리") if mult <= 2 else (10, "교차")
-    NCAP = 2.5 * equity          # 코인당 명목 상한 (두 코인 합 자본의 5배) — 한 봉 급락에 계좌가 사라지지 않게
+    NCAP = 2.5 * equity if MARGIN == "교차" else 0.45 * LEV_SET * equity   # 코인당 명목 상한 (교차: 두 코인 합 자본의 5배 / 격리: 증거금 합이 자본의 90%를 넘지 않게)
     if mult > 2: st.caption(f"배율 {mult:g} → 거래소는 **교차 증거금 · 레버리지 10배**로 설정 (명목 합이 자본의 5배를 넘지 않게 앱이 자름)")
     order = st.radio("주문 방식 (시장가는 배율 3에서 연 −18%p · 배율 6에서 −67%p)", ["지정가 (Post-only, 메이커) — 권장", "시장가 (테이커)"], horizontal=True, key="order")
     mtf_on = st.checkbox("흐름 정렬 역가중 (기본) — 주봉·일봉·4시간이 모두 같으면 ½, 4시간이 둘 다 거스르면 1.5배 · 11년 확인: 최근 5년은 좋았고(샤프 0.63→0.96) 2015~2021엔 나빴음(2.31→2.02), 낙폭은 줄어듦", True, key="mtf_on")
@@ -140,7 +199,7 @@ with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for
         _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
         _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
     st.caption("거래소 포지션 화면의 수량·평단 그대로 넣으면 저장됩니다(다시 들어와도 유지). 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
-_Pn = {"equity": float(equity), "on": bool(pos_on),
+_Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0),
        **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
 if any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
     st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
@@ -167,7 +226,7 @@ WP = False   # 횡보면 ½: 11년 확인(2015~2021 처음 보는 기간)에서 
 
 
 @st.cache_data(ttl=600, show_spinner="4H 봉 읽는 중…")
-def load(symbol: str):
+def load(symbol: str, slot: str = ""):      # slot = 지금 4H 칸 → 마감 직후엔 캐시를 기다리지 않고 바로 새 봉 (12-13: 최대 10분 늦던 문제)
     df = data.drop_unclosed(data.fetch_candles(symbol, "4H", 1600), "4H")   # 주봉 26주 추세용 여유
     v = RL.one(df)
     v["src"] = data.SOURCE.get((symbol, "4H"), "Bitget")
@@ -175,7 +234,7 @@ def load(symbol: str):
         import wave_live as WL
         v["wave"] = WL.state(df); v["wave_prev"] = WL.state(df.iloc[:-1]); v["f53"] = [f for f in (WL.fate53(df, 4.0), WL.fate53(df, 8.0)) if f]
     except Exception:
-        v["wave"] = v["wave_prev"] = None; v["f53"] = []
+        v["wave"] = v["wave_prev"] = None; v["f53"] = []; v.setdefault("fail", []).append("파동")
     try:
         import cosmos_live as CL
         v["er"] = CL.er_state(df); v["er_prev"] = CL.er_state(df.iloc[:-1])
@@ -191,17 +250,17 @@ def load(symbol: str):
         import trade_live as TL0
         v["trail"] = TL0.trail_state(df); v["trail_prev"] = TL0.trail_state(df.iloc[:-1])
     except Exception:
-        v["trail"] = v["trail_prev"] = None          # 직전 마감 기준 목표 (방금 바뀌었는지 표시용)
+        v["trail"] = v["trail_prev"] = None; v.setdefault("fail", []).append("추적 익절")
     try:
         import mtf_live as ML
         v["mtf"] = ML.state(df)
     except Exception:
-        v["mtf"] = None
+        v["mtf"] = None; v.setdefault("fail", []).append("흐름 정렬")
     try:
         import novel as N0
         r0 = np.concatenate([[0.0], np.diff(np.log(df["close"].to_numpy(float)))]); v["cap"] = float(min(N0.TV / N0.sigma(r0)[-1], N0.LMAX))
     except Exception:
-        v["cap"] = 0.0
+        v["cap"] = 0.0; v.setdefault("fail", []).append("돈의 흐름")
     F = FN.frame(df)
     v.update({"atr": float(F["atr"][-1]), "res": float(F["res"][-1]), "sup": float(F["sup"][-1]), "trig": RL.triggers(df)})
     try:
@@ -264,6 +323,10 @@ STEP = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}   # 비트겟 최소 주문 단위(�
 
 
 MIN_TARGET = 0.5   # 이보다 작은 목표(USDT)만 '방향 없음' → 관망
+HOLD_BAND = 0.30  # 같은 방향이고 목표와 차이가 지금 수량의 30% 미만이면 그대로 (12-13 research/band_test.py: 2016~ 연수익 +92%→+95%, 11년 중 9년 같거나 나음,
+                  # 체결 월 218→56회 — 자본이 커지면 수량을 지금 가격으로 바꿀 때 생기는 0.0001 BTC급 조정이 전체 할 일의 72%였음)
+def held(ref: float, tgt: float) -> float:
+    return ref if (ref and tgt and np.sign(ref) == np.sign(tgt) and abs(tgt - ref) < HOLD_BAND * abs(ref)) else tgt
 SIZE_FLOOR = 0.25  # 약한 신호의 수익 극대화 크기 = 앱 보통 크기의 ¼ (12-10 검증: ¼까지는 같은 낙폭 연수익 그대로, ½부터 줄어듦)
 TYP_POS = {"BTCUSDT": 0.1402, "ETHUSDT": 0.1024}   # 앱 보통 포지션 크기 (|pos| 중앙, 2016~2026)
 
@@ -401,7 +464,7 @@ if SWING:
     render_journal()
     st.stop()
 
-st.caption("4시간 마감(01·05·09·13·17·21시) 뒤 확인 · 마감가로만 실행 (봉 중간 즉시 실행은 11년 검증에서 손해) · 수익 보장 없음")
+st.caption("4시간 마감(01·05·09·13·17·21시) 뒤 확인 · 마감가로만 실행 (봉 중간 즉시 실행은 11년 검증에서 손해) · 같은 방향이면 목표와 30% 미만 차이는 그대로 · 수익 보장 없음")
 
 def f53_txt(f, sym):
     """5파·3파 판별 한 줄 (wave_live.fate53, 종가 기준)."""
@@ -453,7 +516,7 @@ rows = {}
 errs = {}
 for sym, nm in COINS.items():
     try:
-        rows[sym] = load(sym)
+        rows[sym] = load(sym, str((pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=20)).floor("4h")))
     except Exception as e:
         errs[nm] = str(e)
         st.warning(f"{nm} 데이터 오류: {e}")
@@ -694,13 +757,27 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         return None, None
     mine = MY.get(sym) if MY else None
     if mine is not None:
-        ref_q, ref_e = qty(mine[0] * last, last, stp) if mine[0] else 0.0, mine[1]; ref_src = "내 입력"
+        ref_q, ref_e = (float(round(mine[0] / stp) * stp) if mine[0] else 0.0), mine[1]; ref_src = "내 입력"   # 실제 보유 그대로 (상한으로 자르지 않음)
     else:
         ref_q = q_prev; ref_e, _t0 = app_entry(q_prev); ref_src = "앱 기준"
-    kind, ktxt = TL.classify(ref_q, q_now, last, ref_e, stp, nm)
-    if px and MAKER and abs(q_now - ref_q) > 1e-12:        # 주문 방향 = 바뀌는 쪽 (숏 줄이기 = 사기 → 매수1호가)
-        _buy = q_now - ref_q > 0
-        entry = f"{'매수1호가' if _buy else '매도1호가'} {(px[1] if _buy else px[2]):,.{pf}f} 지정가 {'사기' if _buy else '팔기'}" + (f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT" if has else "")
+    q_do = held(ref_q, q_now) if mine is not None else q_now              # 실제로 들고 있을 수량 (내 포지션 모드에서만 작은 차이 그대로 — 앱 기준 모드는 쌓이지 않게)
+    kind, ktxt = TL.classify(ref_q, q_do, last, ref_e, stp, nm)
+    if q_do == ref_q and abs(q_now - ref_q) > stp / 2:
+        ktxt += f" <span style='font-size:0.8rem;color:#6b7280'>· 앱 목표 {abs(q_now):.{dq}f}와 차이 {abs(q_now - ref_q) / abs(ref_q):.0%} → 30% 미만은 그대로</span>"
+    if mine is not None and ref_q and not ref_e and kind in ("익절", "부분익절"):          # 평단이 없으면 익절인지 손절인지 모름
+        kind = {"익절": "정리", "부분익절": "부분정리"}[kind]; ktxt += " · 평단을 넣으면 익절/손절로 표시"
+    _fail = []                                                             # 12-13: 켜 둔 부품의 자료를 못 받으면 조용히 빠져 목표가 틀어짐 → 보류
+    _vf_ = set(v.get("fail", []))                                         # load() 안에서 실패한 부품 (자료 없음과 '해당 없음'을 구분)
+    if FLOW and ("돈의 흐름" in _vf_ or not (FLW and nm in FLW)): _fail.append("돈의 흐름")
+    if TRAIL and "추적 익절" in _vf_: _fail.append("추적 익절")
+    if MTF and not SWING and "흐름 정렬" in _vf_: _fail.append("흐름 정렬")
+    if WAVE and "파동" in _vf_: _fail.append("파동")
+    if _fail:
+        q_do = ref_q; kind = "보류"
+        ktxt = f"{'·'.join(_fail)} 자료를 못 받음 → 목표가 틀릴 수 있어 <b>지금 포지션 그대로</b> · 몇 분 뒤 새로고침 (계속되면 △ 근거·검증의 접속 진단)"
+    if px and MAKER and abs(q_do - ref_q) > 1e-12:         # 주문 방향 = 바뀌는 쪽 (숏 줄이기 = 사기 → 매수1호가)
+        _buy = q_do - ref_q > 0
+        entry = f"{'매수1호가' if _buy else '매도1호가'} {(px[1] if _buy else px[2]):,.{pf}f} 지정가 {'사기' if _buy else '팔기'}" + (f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_do)*last/LEV_SET:,.0f} USDT" if has else "")
     if kind in ("부분익절", "익절") and trl and TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) == 1.0 and TL.factor(trl, float(np.sign(_raw))) < 1.0:
         ktxt += " · 최고점 대비 2ATR 되돌림"
     # 진입 뒤 평단 (다음 마감 판정용)
@@ -711,14 +788,14 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         if e_now is None: e_now, e_src = last, "지금 가격"
     lines = []
     for r in T:
-        tg = qty(tgt_of(r), last, stp)
-        if abs(tg - q_now) < stp / 2: continue
+        tg = held(q_do, qty(tgt_of(r), last, stp))
+        if abs(tg - q_do) < stp / 2: continue
         if r["lo"] >= v["close"] - 1e-9 and (up is None or r["lo"] < up[0]): up = (r["lo"], tg, r)
         if r["hi"] <= v["close"] + 1e-9 and (dn is None or r["hi"] > dn[0]): dn = (r["hi"], tg, r)
     tf_now = tfx(_raw)
     for edge, arrow, word_ in ((up, "▲", "위"), (dn, "▼", "아래")):
         if edge and np.isfinite(edge[0]):
-            kd, tx = TL.classify(q_now, edge[1], edge[0], e_now, stp, nm)
+            kd, tx = TL.classify(q_do, edge[1], edge[0], e_now, stp, nm)
             if kd in ("부분익절", "익절") and trl and np.sign(raw_of(edge[2])) == trl.get("dir") and tfx(raw_of(edge[2]), CL.mid(edge[2])) < tf_now:
                 tx += " · 최고점 대비 2ATR 되돌림" + (" (½이 최소 주문 단위보다 작아 전량)" if (edge[1] == 0 and abs(tgt_of(edge[2])) > 0.5) else "")
             lines.append(f"{arrow} <b>{edge[0]:,.{pf}f}</b> {word_}로 마감 → " + TL.pill(kd, tx))
@@ -728,7 +805,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     if has:
         strength = "(강)" if "(강)" in vd else "(약)"
         if not vd.startswith(side): strength = "(약해짐)"
-    change = q_prev != q_now
+    change = np.sign(q_prev) != np.sign(q_now)
     action = TL.pill(kind, ktxt, big=True)
     sub = f"{close_t:%H:%M} 마감 · " + ("내 포지션 기준" if mine is not None else f"직전 목표 {desc(q_prev, nm, dq)} 기준")
     hold = ""
@@ -740,7 +817,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
             if TRAIL and trl.get("cut"): hold += " · 절반 익절 완료(이 방향 끝날 때까지 ½)"
             elif trl.get("cut_px") is not None: hold += f" · 부분익절 감시 중 (최고 {trl['peak']:,.{pf}f})"
             else: hold += f" · {trl['arm_px']:,.{pf}f} {'위' if trl['dir'] > 0 else '아래'}까지 가면 부분익절 감시 시작"
-    qline = (f"{abs(q_now):.{dq}f} {nm} · 약 {abs(q_now)*last:,.0f} USDT" if has else "포지션 없음")
+    qline = (f"{abs(q_do):.{dq}f} {nm} · 약 {abs(q_do)*last:,.0f} USDT" if has else "포지션 없음")
     if has and e_now and e_src != "지금 가격":
         _pn = np.sign(q_now) * (last / e_now - 1)
         qline += f" · 평단 {e_now:,.{pf}f} <b style='color:{'#15803d' if _pn >= 0 else '#b91c1c'}'>{_pn:+.1%}</b>"
@@ -748,7 +825,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
     # 지금 가격이면 다음 마감에 (마감 확인 뒤 실행 — research/intrabar.py: 봉 중간 즉시 실행은 손해)
     _rw = next((r for r in T if (not np.isfinite(r["lo"]) or r["lo"] <= last) and (not np.isfinite(r["hi"]) or last < r["hi"])), None)
     if _rw is not None:
-        _kp, _tp = TL.classify(q_now, qty(tgt_of(_rw), last, stp), last, e_now, stp, nm)
+        _kp, _tp = TL.classify(q_do, held(q_do, qty(tgt_of(_rw), last, stp)), last, e_now, stp, nm)
         preview = (f"지금 가격({last:,.{pf}f})이면 {next_t:%H:%M} 마감에도 <b>그대로</b>" if _kp in ("유지", "관망")
                    else f"지금 가격({last:,.{pf}f})으로 {next_t:%H:%M}에 마감하면 → " + TL.pill(_kp, _tp) + "<span style='font-size:0.76rem;color:#6b7280'>마감 확인 뒤 실행</span>")
     else:
@@ -820,7 +897,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
                         f"<span style='font-size:0.78rem;color:#4b5563'> 과거 같은 경우({side} + {_key.split(' (')[0]}) 7일 뒤 이 포지션 맞음 {_c['hit']:.0%} · 평균 {_c['mean']:+.1%}</span>")
     _fr = funding_rate(sym)
     if _fr is not None and has:
-        _pay = np.sign(q_now) * _fr > 0; _day = abs(_fr) * 3 * abs(q_now) * last
+        _pay = np.sign(q_now) * _fr > 0; _day = abs(_fr) * 3 * abs(q_do) * last
         _fc = chip(f"펀딩 {_fr * 100:+.4f}%/8h · {side} {'냄' if _pay else '받음'} 하루 약 {_day:.2f} USDT" + (" · 과열" if abs(_fr) >= 0.0005 else ""), (-1 if _pay else 1) if (abs(_fr) >= 0.0005 or _day >= 0.01) else 0)
         if abs(_fr) >= 0.0005: chips += _fc
         else: more += _fc
@@ -848,18 +925,18 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
             st.session_state[_tk] = True
             st.toast(f"{nm} {KNAME.get(kind, kind)} — {ktxt}. 규칙대로 수익을 챙길 차례입니다.")
     with badge_cols[i_c]:
-        st.markdown(badge(nm, f"${last:,.{pf}f}", word, strength, qline, action, sub, preview, lines, chips, entry if kind not in ("유지", "관망") or (not has and abs(notional) > 0.5) else ""), unsafe_allow_html=True)
-        if mine is not None and abs(q_now - ref_q) > stp / 2:            # 카드대로 주문했으면 한 번 눌러 내 포지션 갱신
-            _buy = q_now - ref_q > 0
+        st.markdown(badge(nm, f"${last:,.{pf}f}", word, strength, qline, action, sub, preview, lines, chips, entry if (kind not in ("유지", "관망", "보류")) or (kind != "보류" and not has and abs(notional) > 0.5) else ""), unsafe_allow_html=True)
+        if mine is not None and abs(q_do - ref_q) > stp / 2:             # 카드대로 주문했으면 한 번 눌러 내 포지션 갱신
+            _buy = q_do - ref_q > 0
             _fill = (px[1] if _buy else px[2]) if (px and MAKER) else last
-            if q_now == 0:
+            if q_do == 0:
                 _np = {"dir": "없음", "q": 0.0, "e": 0.0}
-            elif ref_q == 0 or np.sign(ref_q) != np.sign(q_now) or not ref_e:
-                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": round(float(_fill), 2)}
-            elif abs(q_now) > abs(ref_q):                                 # 추가 → 가중 평균
-                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": round(float((abs(ref_q) * ref_e + (abs(q_now) - abs(ref_q)) * _fill) / abs(q_now)), 2)}
+            elif ref_q == 0 or np.sign(ref_q) != np.sign(q_do) or not ref_e:
+                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": round(float(_fill), 2)}
+            elif abs(q_do) > abs(ref_q):                                  # 추가 → 가중 평균
+                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": round(float((abs(ref_q) * ref_e + (abs(q_do) - abs(ref_q)) * _fill) / abs(q_do)), 2)}
             else:                                                         # 줄이기 → 평단 그대로
-                _np = {"dir": "롱" if q_now > 0 else "숏", "q": abs(q_now), "e": float(ref_e)}
+                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": float(ref_e)}
             _lbl = "포지션 없음" if _np["dir"] == "없음" else f"{_np['dir']} {_np['q']:.{dq}f} @{_np['e']:,.{pf}f}"
             if st.button(f"카드대로 체결함 → 내 포지션 {_lbl}로 저장", key=f"fill_{sym}", help="체결가는 지금 호가로 계산 — 실제 체결 평단과 다르면 위 '내 실전 포지션'에서 고치면 됩니다"):
                 st.session_state["_pos_pending"] = {sym: _np}
@@ -868,9 +945,9 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
         tab_info.markdown(f'<div style="font-size:0.85rem;color:#4b5563;line-height:1.5">{mood}</div>', unsafe_allow_html=True)
     tb = []; seg = []
     for r in reversed(T):                                   # 위 가격대 → 아래, 같은 결과가 이어지면 한 줄로
-        tgt = qty(tgt_of(r), last, stp)
+        tgt = held(q_do, qty(tgt_of(r), last, stp))
         _px = r["lo"] if np.isfinite(r["lo"]) and r["lo"] >= v["close"] else (r["hi"] if np.isfinite(r["hi"]) else last)
-        _kd, _tx = TL.classify(q_now, tgt, _px, e_now, stp, nm); act = f"{_kd} · {_tx}"
+        _kd, _tx = TL.classify(q_do, tgt, _px, e_now, stp, nm); act = f"{_kd} · {_tx}"
         if seg and seg[-1][2] == tgt and seg[-1][3] == act: seg[-1][0] = r["lo"]
         else: seg.append([r["lo"], r["hi"], tgt, act])
     for lo_, hi_, tgt, act in seg:
@@ -906,10 +983,10 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
             ttxt = f"없음 · 감시 저점 {tr_['last_low']:,.1f}" if tr_.get("last_low") else "없음"
         tab_info.caption(f"베어트랩 · {ttxt}" + ("" if TRAP else " (설정에서 켜야 반영)"))
     if sv:
-        side_s = "롱" if sv["side"] > 0 else "숏"; held = "롱" if sv["held_side"] > 0 else ("숏" if sv["held_side"] < 0 else "없음")
+        side_s = "롱" if sv["side"] > 0 else "숏"; held_s = "롱" if sv["held_side"] > 0 else ("숏" if sv["held_side"] < 0 else "없음")
         mte = f"{sv['m_te']:+.1%}" if sv["m_te"] is not None else "-"
         tab_info.caption(f"두 달 모양: 지금 모양은 '{side_s} 모양' (모양 {sv['cluster']}번 · 학습기간 다음 10일 평균 {sv['m_tr']:+.1%}, 확인기간 {mte}) · "
-                   f"모양 몫은 {sv['since']}부터 {held} 유지 중 (남은 {sv['days_left']}일, 10일 단위로만 바꿈) · 모양 몫 {k*sp0:+,.0f} + 4시간 몫 {k*wt*v['pos']:+,.0f} = 합계 {notional:+,.0f} USDT (+롱 / −숏)")
+                   f"모양 몫은 {sv['since']}부터 {held_s} 유지 중 (남은 {sv['days_left']}일, 10일 단위로만 바꿈) · 모양 몫 {k*sp0:+,.0f} + 4시간 몫 {k*wt*v['pos']:+,.0f} = 합계 {notional:+,.0f} USDT (+롱 / −숏)")
         with tab_info.expander(f"△ {nm} 두 달 모양 보기", expanded=False):
             fg = go.Figure()
             fg.add_trace(go.Scatter(y=sv["shape"], mode="lines", name="지금 60일 모양", line=dict(color="#1f4fbf", width=3)))
@@ -936,6 +1013,26 @@ try:
                            "한두 달 성적으로 방법을 바꾸지 마세요.")
 except Exception:
     pass
+
+with tab_info.expander("△ 작은 조정은 그대로 — 30% 허용 폭 (12-13)", expanded=False):
+    st.markdown("""
+**왜**: 앱 목표는 USDT 크기로 정해지고, 수량은 지금 가격으로 바꿈. 자본이 커지면 최소 단위(0.0001 BTC · 0.01 ETH)가 포지션의 몇 %밖에 안 돼서
+가격만 조금 움직여도 '추가 0.0001' '부분손절 0.0002' 같은 할 일이 생김 → 내 포지션 기준으로는 **할 일의 72%가 10% 미만 조정**이었음.
+
+**규칙**: 같은 방향이고 목표와 차이가 지금 수량의 30% 미만이면 그대로. 방향이 바뀌거나, 0이 되거나, 추적 부분익절(½)처럼 30% 넘게 바뀌면 바로 따름.
+
+**시험** (앱 신호 그대로, 자본 2,000 · 배율 3, 코인 수량 반올림, 지정가 0.02%)
+
+| 허용 폭 | 연수익 2016~ | 2024~ | 월 체결 (BTC+ETH) | 0% 대비 이긴 해 |
+|---|---|---|---|---|
+| 0% (예전) | +92% | +91% | 218회 | — |
+| 10% | +93% | +92% | 64회 | 7/11 |
+| 20% | +94% | +91% | 59회 | 6/11 |
+| **30% (채택)** | +95% | +93% | 56회 | 9/11 |
+| 50% | +96% | +95% | 43회 | 6/11 (2017년 한 해 덕, 낙폭 −14%→−17%) |
+
+→ 수익은 같거나 조금 나음(수수료 절약), 할 일은 ¼로 줄어듦. 10~30%는 모두 비슷해서 숫자 자체보다 '작은 건 무시'가 핵심.
+""")
 
 with tab_info.expander("△ 수익을 가장 크게 바꾸는 것 — 체결·실전 우위·입금 (12-11)", expanded=False):
     st.markdown("""
@@ -1958,15 +2055,16 @@ with tab_info.expander("△ 검증 성적 (5년, 과장 없이)", expanded=False
 
 # 매매 탭 맨 위: 오늘 한 줄
 if SUMM:
-    _todo = [x for x in SUMM if x["kind"] not in ("유지", "관망")]
+    _todo = [x for x in SUMM if x["kind"] not in ("유지", "관망", "보류")]
+    _hold = [x["nm"] for x in SUMM if x["kind"] == "보류"]
     _bits = []
     for x in SUMM:
         if x["has"] and x["pnl"] is not None:
             _bits.append(f"{x['nm']} {x['side']} <b style='color:{'#15803d' if x['pnl'] >= 0 else '#b91c1c'}'>{x['pnl']:+.1%}</b>")
         elif x["has"]: _bits.append(f"{x['nm']} {x['side']} 새로 시작")
         else: _bits.append(f"{x['nm']} 관망")
-    _head = ("<b>할 일 있음</b> · " + " · ".join(f"{x['nm']} {KNAME.get(x['kind'], x['kind'])}" for x in _todo)) if _todo else "<b>지금 할 일 없음</b> · 들고 기다리면 됩니다"
-    top_box.markdown(f'<div style="padding:9px 12px;border-radius:10px;background:{"#fff7e6" if _todo else "#f1f7f3"};border:1px solid {"#f3d29b" if _todo else "#cfe5d7"};'
+    _head = (f"<b style='color:#b91c1c'>자료 실패 → {'·'.join(_hold)} 주문 보류</b> · " if _hold else "") + (("<b>할 일 있음</b> · " + " · ".join(f"{x['nm']} {KNAME.get(x['kind'], x['kind'])}" for x in _todo)) if _todo else ("나머지는 할 일 없음" if _hold else "<b>지금 할 일 없음</b> · 들고 기다리면 됩니다"))
+    top_box.markdown(f'<div style="padding:9px 12px;border-radius:10px;background:{"#fde8e8" if _hold else ("#fff7e6" if _todo else "#f1f7f3")};border:1px solid {"#f5b5b5" if _hold else ("#f3d29b" if _todo else "#cfe5d7")};'
                      f'font-size:0.92rem;color:#1f2937;margin-bottom:10px">{_head} │ {" · ".join(_bits)} │ 다음 확인 {SUMM[0]["next"]:%H:%M}</div>', unsafe_allow_html=True)
 
 
@@ -1995,12 +2093,62 @@ def krw_rate():
         return 1400.0
 
 
+def _sim(P, t, cap, mon, m):
+    """score_live 판마다 시작 시각을 받는 방식이 달라(시간대 있음/없음) 둘 다 시도."""
+    import score_live as SC
+    try:
+        return SC.simulate(P, t, cap, mon, m)
+    except (TypeError, ValueError):
+        return SC.simulate(P, pd.Timestamp(t).tz_convert("UTC").tz_localize(None), cap, mon, m)
+
+
 with tab_gain:
+    # ── △ 실전 검증판 (12-13): 같은 기간 앱 기록과 실제 계좌를 나란히 → 최대 배율 6 판정 (입력칸은 계산이 실패해도 그려지게 try 밖) ──
+    VF_M = 3.0                                             # 검증 기간 규칙 배율 (최대 3) — 지금 배율로 다시 계산하면 6으로 올린 뒤 판정이 뒤집힘
+    st.markdown("**△ 실전 검증판 — 최대 배율 6으로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
+    _v = st.columns(4)
+    _now_k = pd.Timestamp.now(tz="Asia/Seoul"); _today_d = _now_k.date(); _vmin = (_now_k - pd.Timedelta(days=170)).date()
+    if st.session_state.get("vf_sd") and st.session_state["vf_sd"] < _vmin: st.session_state["vf_sd"] = _vmin
+    if st.session_state.get("vf_sd") and st.session_state["vf_sd"] > _today_d: st.session_state["vf_sd"] = _today_d
+    vf_sd = _v[0].date_input("실전 시작일", min_value=_vmin, max_value=_today_d, key="vf_sd")
+    vf_sc = _v[1].number_input("그날 자본 (USDT)", 1.0, 10_000_000.0, step=10.0, key="vf_sc")
+    vf_nd = _v[2].number_input("그 뒤 입금−출금 (USDT)", -10_000_000.0, 10_000_000.0, step=10.0, key="vf_nd", help="출금은 빼서 넣기 (예: 500 넣고 200 뺐으면 300)")
+    vf_now = _v[3].number_input("지금 비트겟 총자산 (USDT)", 0.0, 10_000_000.0, step=10.0, key="vf_now", help="미실현 손익 포함 총자산. 0이면 △ 설정의 '선물 계좌 자본'을 씀")
+    _vfn = {"sd": str(vf_sd), "sc": float(vf_sc), "nd": float(vf_nd), "now": float(vf_now)}
+    if st.session_state.POS.get("vf") != _vfn: st.session_state.POS = _pos_save({**st.session_state.POS, "vf": _vfn})
     try:
         import score_live as SC
         _flags = (MTF, WAVE, FLOW, TRAIL, EXCH)
         P_ = {COINS[s_]: load_pos(s_, str(rows[s_][0].index[-1]), _flags) for s_ in COINS if s_ in rows}
-        curve, TR = SC.simulate(P_, pd.Timestamp(s_date).tz_localize("Asia/Seoul").tz_convert("UTC"), float(s_cap), float(s_mon), float(mult))
+        _cv, _ = _sim(P_, pd.Timestamp(vf_sd).tz_localize("Asia/Seoul").tz_convert("UTC"), float(vf_sc), 0.0, VF_M)
+        _days = (_today_d - vf_sd).days
+        if _cv.empty or _days < 1:
+            st.caption("시작일이 오늘이라 아직 비교할 기간이 없습니다 — 하루 이상 지나면 나옵니다.")
+        else:
+            _live_now = float(vf_now) if vf_now > 0 else float(equity)
+            _r_live = (_live_now - vf_sc - vf_nd) / max(vf_sc + 0.5 * vf_nd, 0.1 * vf_sc)
+            _r_app = float(_cv.iloc[-1]) / float(vf_sc) - 1
+            _ratio = _r_live / _r_app if _r_app > 0 else None
+            _ok = _r_app > 0 and _r_live > 0 and (_ratio >= 0.7 or _r_live - _r_app >= -0.03)
+            w1, w2, w3, w4 = st.columns(4)
+            w1.metric("지난 날", f"{_days}일", f"판정까지 {max(60 - _days, 0)}일", delta_color="off")
+            w2.metric("실전 수익률", f"{_r_live:+.1%}", f"{_live_now - vf_sc - vf_nd:+,.1f} USDT", delta_color="off")
+            w3.metric("같은 기간 앱 기록", f"{_r_app:+.1%}", f"배율 {VF_M:g} · 지정가", delta_color="off")
+            w4.metric("따라온 비율", "—" if _ratio is None else f"{_ratio:.0%}", f"실전 − 앱 {(_r_live - _r_app) * 100:+.1f}%p", delta_color="off")
+            _mx = float(st.session_state.get("mmax", 3.0)) if bmode.startswith("자동") else None
+            if _days < 60:
+                _vd = f"검증 중 ({_days}/60일)" + ("" if _ratio is None else f" · 지금까지 {_ratio:.0%} ({'기준 안' if _ok else '기준 밖'})") + " → 판정 전이라 최대 배율 3 유지"
+            elif _r_app <= 0:
+                _vd = "앱 기록도 손실 구간 → 올릴 근거 없음, 최대 배율 3 유지 (앱이 다시 이익일 때 판정)"
+            elif _ok:
+                _vd = "통과 → △ 설정에서 최대 배율 6으로 올려도 됨" if (_mx is None or _mx < 6) else "통과 · 이미 최대 6"
+            else:
+                _vd = "미달 → 최대 배율 3 유지 · 차이 원인 확인: 시장가 체결 · 마감 뒤 늦은 체결 · 카드와 다른 수량 · 입금 입력 누락"
+            st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{'#f1f7f3' if _vd.startswith('통과') else '#f8fafc'};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_vd}</b></div>", unsafe_allow_html=True)
+            st.caption("같은 기간·같은 시장이라 시장 운은 빠지고 '체결 차이'(수수료·늦음·수량)만 남아 두 달이면 판단 가능 — 앞으로 시장 우위가 약해지는지는 이걸로 알 수 없음. "
+                       f"앱 기록 = 시작일 자본으로 카드대로(배율 {VF_M:g}·지정가·소수점 수량, 30% 허용 폭·¼ 바닥은 빼고 계산). 중간 입금은 수익에서 빼고 기간 절반만 반영. 앱 수익이 작을 땐 실전도 이익이고 차이 −3%p 안이면 기준 안. 낙폭으로 배율이 3보다 낮았던 기간이 길면 실전이 낮게 나옴.")
+        st.divider()
+        curve, TR = _sim(P_, pd.Timestamp(s_date).tz_localize("Asia/Seoul").tz_convert("UTC"), float(s_cap), float(s_mon), float(mult))
         if curve.empty:
             st.info("시작일이 너무 최근입니다 — 하루 이상 지난 날을 고르세요.")
         else:
