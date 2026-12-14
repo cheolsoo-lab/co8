@@ -7,16 +7,16 @@
 from __future__ import annotations
 import numpy as np, pandas as pd
 import indicators as ta, precision as PR, novel as N
+import robust_live as RL
 
 K, KEEP = 2.0, 0.5
-BAND = 0.175   # 12-14: 검증 엔진(score_live·robust_live.BAND)과 같은 완충 폭 — 0.15였을 때 카드의 ½ 익절 시점이 검증과 달랐음 (ETH 최근 400봉 중 29봉)
 TONE = {"진입": ("#1d4ed8", "#e8efff"), "추가": ("#1d4ed8", "#e8efff"), "부분익절": ("#15803d", "#e6f6ec"), "익절": ("#15803d", "#e6f6ec"),
         "부분손절": ("#c2410c", "#fdeee4"), "손절": ("#b91c1c", "#fde8e8"), "뒤집기": ("#6d28d9", "#efe9fd"), "유지": ("#374151", "#eef0f3"), "관망": ("#6b7280", "#f3f4f6"),
         "보류": ("#b91c1c", "#fde8e8"), "정리": ("#c2410c", "#fdeee4"), "부분정리": ("#c2410c", "#fdeee4")}   # 보류 = 자료 실패, 정리 = 평단 없어 익절/손절 모름
 
 
 def trail_state(df: pd.DataFrame) -> dict:
-    F = PR.coin_frame(df); base = N.band(F["d"] * F["cap"], BAND); c = df["close"].to_numpy(float); atr = ta.atr(df).to_numpy()
+    F = PR.coin_frame(df); base = N.band(F["d"] * F["cap"], RL.BAND); c = df["close"].to_numpy(float); atr = ta.atr(df).to_numpy()
     d = np.sign(base); n = len(d)
     if d[-1] == 0: return {"dir": 0}
     st = n - 1
