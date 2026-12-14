@@ -1,2372 +1,1624 @@
-"""BTC·ETH 최종 분석 (단일 화면).  실행: streamlit run app.py   ·  예전 전체 화면: streamlit run app_full.py
-방향 = 추세(7~90일) + 호흡(4H 연속봉) 앙상블, 크기 = 변동성 맞춤 × 배율, 지지·저항 = 참고 표시(검증상 필터로 쓰면 손해)."""
-from __future__ import annotations
-import json
-import numpy as np
+"""
+app.py — 코인 추천 웹 화면 (핸드폰 우선)
+실행:  streamlit run app.py
+배포:  README.md 참고 (Streamlit Community Cloud 또는 본인 PC/서버)
+
+동작 방식
+- 전체 스캔(무거움)은 신호 봉이 마감될 때만 자동 실행 (4시간봉 기준 한국시간 01·05·09·13·17·21시 직후)
+- 그 사이에는 추천 코인의 현재가만 몇 초 만에 받아서 상태(진입가 근처/추격/무효/놓침)를 자동 갱신
+- v32.8: 전체 스캔은 서버 쪽 별도 작업으로 실행 → 폰 화면을 끄거나 다른 앱으로 가도 분석이 끊기지 않고 끝까지 진행
+⚠️ 참고용 화면입니다. 자동 주문 기능은 없습니다.
+"""
+import math
+import contextlib
+import dataclasses
+import io
+import threading
+import time
+import traceback
+
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
-import data, indicators as ta, robust_live as RL, final as FN
+import app_logic as L
+import crypto_market_regime as cmr
 
-if not hasattr(RL, "triggers"):   # 파일 일부만 바뀐 경우 안내
-    st.error("robust_live.py가 예전 버전입니다. 최신 zip의 파일 전체를 폴더에 덮어쓰고, Streamlit을 껐다가(Ctrl+C) 다시 실행하세요.")
-    st.stop()
-
-st.set_page_config(page_title="△", layout="wide", initial_sidebar_state="collapsed")
-st.markdown("<style>.block-container{padding-top:1rem;padding-bottom:3rem;max-width:1000px}"
-            "[data-testid=stMetricValue]{font-size:1.3rem}</style>", unsafe_allow_html=True)
-
-COINS = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
-STATE = data.STATE
-JOURNAL = STATE / "journal.csv"
-JCOLS = ["date", "symbol", "side", "entry", "exit", "qty", "pnl_usdt", "note"]
-MIN_NOTIONAL = 5.0
-LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명목'이 결정, 레버리지는 증거금만 줄임
-
-# ── 내 실전 포지션·자본 저장 (12-11): 서버 파일 + 주소창 두 곳에 저장, 더 최근 값을 씀 ──
-import time as _time
-from pathlib import Path as _Path
-POS_FILE = _Path(__file__).with_name("my_pos.json")
-POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True, "peak": 0.0, "dep_pk": 0.0, "mmax": 3.0, "dep_m": 10.0, "eq_ts": 0.0,   # 고점·최대 배율도 저장 (12-13: 새로 열 때마다 고점이 자본으로 초기화돼 낙폭 바닥이 안 걸리던 문제)
-               "BTCUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},
-               "ETHUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},   # 12-13: 옛 실제 포지션을 기본값에 두면 저장이 날아갔을 때 그걸로 지시함 → 비움
-               "vf": {"sd": "2026-12-10", "sc": 2000.0, "nd": 0.0, "now": 0.0}}   # 실전 검증판: 시작일·그날 자본·그 뒤 입금−출금·지금 총자산(0=설정 자본)
-
-
-def _gist():
-    """선택: Streamlit Secrets에 GIST_TOKEN·GIST_ID가 있으면 GitHub Gist에도 저장 (재배포·서버 재시작에도 유지)."""
-    try:
-        tok, gid = st.secrets.get("GIST_TOKEN"), st.secrets.get("GIST_ID")
-    except Exception:
-        return None
-    return (tok, gid) if (tok and gid) else None
-
-
-def _gist_read():
-    g = _gist()
-    if not g: return None
-    import requests as _rq
-    r = _rq.get(f"https://api.github.com/gists/{g[1]}", headers={"Authorization": f"token {g[0]}"}, timeout=5)
-    f = r.json().get("files", {}).get("my_pos.json")
-    return json.loads(f["content"]) if f else None
-
-
-def _gist_write(s: dict):
-    g = _gist()
-    if not g: return
-    import requests as _rq
-    _rq.patch(f"https://api.github.com/gists/{g[1]}", headers={"Authorization": f"token {g[0]}"}, json={"files": {"my_pos.json": {"content": json.dumps(s, ensure_ascii=False)}}}, timeout=5)
-
-
-def _pos_load() -> dict:
-    """Gist(선택)·파일·주소(?pos=) 중 가장 최근 저장을 씀. 출처와 시각도 기록 (_src, _ts)."""
-    s = json.loads(json.dumps(POS_DEFAULT)); cands = []
-    try:
-        _g = _gist_read()
-        if _g: cands.append((_g, "Gist"))
-    except Exception:
-        pass
-    try:
-        cands.append((json.loads(POS_FILE.read_text(encoding="utf-8")), "파일"))
-    except Exception:
-        pass
-    try:
-        _q = st.query_params.get("pos")
-        if _q: cands.append((json.loads(_q), "주소"))
-    except Exception:
-        pass
-    cands = [(c_, n_) for c_, n_ in cands if isinstance(c_, dict)]       # 12-14: ?pos=1 같은 형식 오류로 앱이 멈추지 않게
-    s["_found"] = False; s["_ts"] = 0.0; s["_src"] = ""
-    def _tsk(d):
-        try: return float(d[0].get("ts", 0) or 0)
-        except Exception: return 0.0
-    for c_, n_ in sorted(cands, key=_tsk):
-        try:
-            t_ = float(c_.get("ts", 0) or 0)
-        except Exception:
-            continue
-        if t_ <= 0: continue
-        s["_found"] = True; s["_ts"] = t_; s["_src"] = n_
-        for k_, v_ in c_.items():
-            if k_ in s: s[k_] = v_
-    return s
-
-
-def _pos_save(s: dict) -> dict:
-    s = {k_: v_ for k_, v_ in s.items() if not k_.startswith("_")}; s["ts"] = _time.time()
-    try:
-        _gist_write(s)
-    except Exception:
-        pass
-    try:
-        POS_FILE.write_text(json.dumps(s, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
-    try:
-        st.query_params["pos"] = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
-    except Exception:
-        pass
-    return s
-
-
-if "POS" not in st.session_state:
-    st.session_state.POS = _pos_load()
-    _P0 = st.session_state.POS
-    # 12-14: 저장이 없거나, 즐겨찾기 주소의 옛 값(12시간 넘음)만 있으면 → 확인 전까지 저장도 주문 지시도 막음
-    st.session_state["_nf"] = (not _P0.get("_found")) or (_P0.get("_src") == "주소" and _time.time() - float(_P0.get("_ts") or 0) > 12 * 3600)
-    st.session_state.setdefault("equity", float(_P0.get("equity", 2000.0)))
-    st.session_state.setdefault("pos_on", bool(_P0.get("on", True)))
-    st.session_state.setdefault("peak", float(_P0.get("peak") or _P0.get("equity", 2000.0)))
-    st.session_state.setdefault("dep_pk", float(_P0.get("dep_pk") or 0.0))
-    st.session_state.setdefault("mmax", float(_P0.get("mmax") or 3.0))
-    st.session_state.setdefault("plan_dep", float(_P0["dep_m"]) if _P0.get("dep_m") is not None else 10.0)   # 목표 계산용 매달 입금(만원)
-    _vf0 = _P0.get("vf") or POS_DEFAULT["vf"]
-    try:
-        st.session_state.setdefault("vf_sd", pd.Timestamp(_vf0.get("sd") or "2026-12-10").date())
-    except Exception:
-        st.session_state.setdefault("vf_sd", pd.Timestamp("2026-12-10").date())
-    for _k, _d in (("sc", 2000.0), ("nd", 0.0), ("now", 0.0)):
-        st.session_state.setdefault(f"vf_{_k}", float(_vf0.get(_k, _d) or _d) if _k != "nd" else float(_vf0.get(_k, 0.0) or 0.0))
-    for _s, _v in _P0.items():
-        if isinstance(_v, dict) and _s in COINS:
-            st.session_state.setdefault(f"pd_{_s}", _v.get("dir", "없음")); st.session_state.setdefault(f"pq_{_s}", float(_v.get("q", 0) or 0)); st.session_state.setdefault(f"pe_{_s}", float(_v.get("e", 0) or 0))
-for _k in ("peak", "dep_pk", "mmax", "vf_sd", "vf_sc", "vf_nd", "vf_now", "plan_dep"):   # 12-13: 그 칸이 안 그려진 실행(직접 고르기·오류) 뒤에도 값이 지워지지 않게
-    if _k in st.session_state: st.session_state[_k] = st.session_state[_k]
-if st.session_state.get("_nf"):
-    _P0w = st.session_state.POS
-    st.warning(("저장된 내 포지션·자본을 찾지 못했습니다 (앱을 새로 올렸거나 서버가 다시 켜지면 생김)." if not _P0w.get("_found")
-                else f"즐겨찾기 주소에 남은 {pd.Timestamp(_P0w['_ts'], unit='s', tz='UTC').tz_convert('Asia/Seoul'):%m-%d %H:%M} 값입니다 — 그 뒤에 바뀌었을 수 있음.")
-               + " **△ 설정의 자본과 △ 내 실전 포지션을 비트겟과 맞춘 뒤 아래 버튼**을 누르세요. 누르기 전엔 주문 지시를 '보류'로 둡니다. "
-               "계속 유지하려면 Streamlit Secrets에 GIST_TOKEN·GIST_ID를 넣으세요.")
-    if st.button("비트겟과 맞췄음 — 이 값으로 시작", key="nf_ok"):
-        st.session_state["_nf"] = False; st.rerun()
-_pend = st.session_state.pop("_pos_pending", None)       # '카드대로 체결함' 누른 뒤 다음 실행에서 입력칸에 반영
-if _pend:
-    for _s, _v in _pend.items():
-        st.session_state[f"pd_{_s}"] = _v["dir"]; st.session_state[f"pq_{_s}"] = float(_v["q"]); st.session_state[f"pe_{_s}"] = float(_v["e"])
-
-with st.expander("△ 설정", expanded=False):
-    _eq0 = float(st.session_state.get("equity", 2000.0)); _dp0 = float(st.session_state.get("dep_pk", 0.0) or 0.0)
-    if _eq0 - _dp0 > float(st.session_state.get("peak", _eq0) or _eq0):      # 새 고점 → 고점 = 지금 자본, 고점 뒤 입금 0
-        st.session_state["peak"] = _eq0; st.session_state["dep_pk"] = 0.0
-    bmode = st.radio("배율 정하는 방식", ["자동 — 낙폭 바닥 (권장)", "직접 고르기"], horizontal=True, key="bmode")
-    with st.form("cap_form", border=False):            # 12-13: 자본·고점·입금을 한 번에 적용 (따로 고치면 중간에 '새 고점'으로 잘못 잡힘)
-        b1, b2, b3 = st.columns(3)
-        b1.number_input("선물 계좌 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="equity", help="비트겟 선물 계좌 총자산(미실현 포함)")
-        if bmode.startswith("자동"):
-            b2.number_input("계좌 고점 자본 (USDT)", 10.0, 10_000_000.0, step=10.0, key="peak", help="지금까지 가장 컸던 계좌 자본 (자본이 고점을 넘으면 앱이 자동으로 올림 · 저장됨)")
-            b3.number_input("고점 뒤 넣은 돈 (USDT)", 0.0, 10_000_000.0, step=10.0, key="dep_pk", help="고점을 찍은 뒤 새로 입금한 금액 — 입금은 수익이 아니라서 낙폭 계산에서 뺌 (출금했으면 고점을 그만큼 낮추기)")
-        _cap_ok = st.form_submit_button("자본 적용", help="입금했으면 자본과 '고점 뒤 넣은 돈'을 함께 고친 뒤 한 번에 적용 · 값이 같아도 누르면 '확인함'으로 기록")
-    equity = float(st.session_state["equity"])
-    if bmode.startswith("자동"):
-        peak = float(st.session_state.get("peak", equity)); dep_pk = float(st.session_state.get("dep_pk", 0.0))
-        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="처음 2~3달은 3 → △ 내 수익의 실전 검증판이 '통과'면 5 (12-14 파동 2배/¼ 뒤엔 5가 6보다 50억 확률·하위 10% 모두 나음)")
-        _base = max(equity - dep_pk, 0.0); peak = max(peak, _base); dd_now = 1 - _base / peak if peak > 0 else 0.0
-        mult = round(float(mmax * np.clip((1 - dd_now - 0.5) / (0.5 * max(1 - dd_now, 1e-9)), 0, 1)), 1)
-        st.caption(("지금이 고점" if dd_now < 0.005 else f"고점 대비 −{dd_now:.0%}") + f" → **이번 배율 {mult:g}** (최대 {mmax:g} · 고점에서 최대, −20%면 {mmax * 0.75:.1f}, −40%면 {mmax / 3:.1f}, −50%면 0 · 같은 규칙: 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반)")
-    else:
-        mult = st.select_slider("배율 (1.5 기본 · 4~6은 성장 크지만 낙폭 −45~−60%)", options=[0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0], value=1.5, key="mult")
-    LEV_SET, MARGIN = (3, "격리") if mult <= 2 else (10, "교차")
-    NCAP = 2.5 * equity if MARGIN == "교차" else 0.45 * LEV_SET * equity   # 코인당 명목 상한 (교차: 두 코인 합 자본의 5배 / 격리: 증거금 합이 자본의 90%를 넘지 않게)
-    if mult > 2: st.caption(f"배율 {mult:g} → 거래소는 **교차 증거금 · 레버리지 10배**로 설정 (명목 합이 자본의 5배를 넘지 않게 앱이 자름)")
-    order = st.radio("주문 방식 (시장가는 배율 3에서 연 −18%p · 배율 6에서 −67%p)", ["지정가 (Post-only, 메이커) — 권장", "시장가 (테이커)"], horizontal=True, key="order",
-                     help="지정가가 30분 안 채워지면 새 호가로 다시 지정가, 그래도 안 되면 다음 마감에 따라잡기. 주문 25%가 안 채워질 때 시장가로 바꾸면 배율 3에서 연 −8%p, 기다리면 ±0 (research/exec_fill.py)")
-    mtf_on = st.checkbox("흐름 정렬 역가중 (기본) — 주봉·일봉·4시간이 모두 같으면 ½, 4시간이 둘 다 거스르면 1.5배 · 11년 확인: 최근 5년은 좋았고(샤프 0.63→0.96) 2015~2021엔 나빴음(2.31→2.02), 낙폭은 줄어듦", True, key="mtf_on")
-    shape_on = st.checkbox("두 달 모양 반반 운용 (실험) — 4시간 방식 절반 + 일봉 60일 모양 절반을 한 수량으로 합침", False, key="shape_on")
-    trap_on = st.checkbox("베어트랩 추가 (엄격 기준 통과 · 설정값 민감) — 직전 저점을 깼다가 3봉 안에 되돌아오면 24시간 롱 추가", False, key="trap_on")
-    flow_on = st.checkbox("돈의 흐름 주머니 (기본·권장) — 테더·코인베이스 프리미엄이 높으면 롱 쪽, 낮으면 숏 쪽으로 최대 변동성 목표의 ½ 추가 · 비트겟 2022-08~ 샤프 1.77→1.95", True, key="flow_on")
-    ex_on = st.checkbox("거래소 순유출 주머니 (시험 · 엄격 기준 미달) — 최근 30일 코인이 거래소에서 빠져나가면 롱 쪽, 들어오면 숏 쪽으로 변동성 목표의 ¼ 추가 · 비트겟 2022-08~ 샤프 2.15→2.23 (½이면 2.30), 바이낸스 2018~22 1.50→1.71", False, key="ex_on")
-    val_on = st.checkbox("가치 구간 보정 (시험 · 엄격 기준 미달) — 온체인 MVRV(가격÷실현가) 0.95 아래부터 숏을 줄여 0.65 아래면 숏 끄고 작은 롱 · 샤프 2.13→2.19 (하루 늦으면 +0.04) · 방향을 더 맞히는 게 아니라 흔들림만 조금 줄임 · ETH 2018~19 같은 긴 하락장에선 손해", False, key="val_on")
-    bot_on = st.checkbox("바닥 확인 롱 (시험 · 엄격 기준 미달) — MVRV<1·200일선 아래에서 '높은 저점 + 25일선 회복'이 뜨면 롱 1몫 덧댐(앱 숏은 그대로, 직전 20일 최저 아래 손절) · 샤프 2.13→2.20, 2022~26 1.71→1.74, 배율 3 연 +126→+143%", False, key="bot_on")
-    trail_on = st.checkbox("추적 부분익절 (기본·권장) — 방향 시작 뒤 유리하게 2ATR 이상 갔다가 최고점에서 2ATR 되돌리면 절반 익절 · 비트겟 2022-08~ 샤프 1.95→2.15, 낙폭 −16%→−12% (같은 배율이면 연 수익은 조금 줄고, 같은 낙폭이면 성장 ↑)", True, key="trail_on")
-    wave_on = st.checkbox("파동 국면 크기 (기본·권장) — 중파동이 높은 저점(2파)·4파 확인 뒤 새로 시작하면 그 방향 2배·반대 ¼ (12-14: 1.5배·½에서 강화) · 11년 샤프 1.89→2.04, 비트겟 5년 1.36→1.55", True, key="wave_on")
-    mode = st.radio("매매 방식 (하나만 고르기 — 둘은 보는 기간이 달라 서로 다른 말을 할 수 있음)",
-                    ["4시간 추세 — 롱·숏 모두 (기본·권장, 낙폭 작음)", "스윙 — 길게 먹기 (롱만, 최근 5년 성적 약함, 낙폭 큼)"], key="mode")
-    _qp = st.query_params
-    def _qf(k_):
-        try:
-            return float(_qp.get(k_, 0) or 0)
-        except Exception:
-            return 0.0
-    st.markdown("**수익판** — 이 날부터 앱대로 했다면")
-    _c2 = st.columns(3)
-    _today = pd.Timestamp.now(tz="Asia/Seoul").normalize()
-    try:
-        _sd0 = pd.Timestamp(_qp.get("sd")).date() if _qp.get("sd") else (_today - pd.Timedelta(days=30)).date()
-    except Exception:
-        _sd0 = (_today - pd.Timedelta(days=30)).date()
-    _sdmin = (_today - pd.Timedelta(days=170)).date()
-    s_date = _c2[0].date_input("시작일 (최근 170일 안)", max(_sd0, _sdmin), min_value=_sdmin, max_value=_today.date(), key="s_date")
-    s_cap = _c2[1].number_input("시작 자본 (USDT)", 1.0, 10_000_000.0, (_qf("sc") or float(equity)), 10.0, key="s_cap")
-    s_mon = _c2[2].number_input("매달 추가 입금 (USDT)", 0.0, 1_000_000.0, (_qf("sm") if _qp.get("sm") is not None else 70.0), 10.0, key="s_mon")
-    _new2 = {"sd": str(s_date), "sc": f"{s_cap:g}", "sm": f"{s_mon:g}"}
-    if any(_qp.get(k_) != v_ for k_, v_ in _new2.items()):
-        try:
-            _qp.update(_new2)
-        except Exception:
-            pass
-_STEP0 = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}
-_ptxt = lambda s_, n_: (f"{n_} 없음" if st.session_state.get(f"pd_{s_}", "없음") == "없음" or float(st.session_state.get(f"pq_{s_}", 0) or 0) <= 0
-                        else f"{n_} {st.session_state[f'pd_{s_}']} {float(st.session_state[f'pq_{s_}']):g} @{float(st.session_state.get(f'pe_{s_}', 0) or 0):,.2f}")
-_svt = float(st.session_state.POS.get("ts") or st.session_state.POS.get("_ts") or 0)
-with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for s_, n_ in COINS.items()) + (f" · 저장 {pd.Timestamp(_svt, unit='s', tz='UTC').tz_convert('Asia/Seoul'):%m-%d %H:%M}" if _svt > 0 else " · 저장 없음"), expanded=False):
-    pos_on = st.checkbox("내 포지션 기준으로 '지금 할 일' 계산 (끄면 앱 카드를 그대로 따랐다고 가정)", key="pos_on")
-    for _s, _n in COINS.items():
-        _c = st.columns([1.4, 1, 1])
-        _c[0].radio(f"{_n} 방향", ["없음", "롱", "숏"], horizontal=True, key=f"pd_{_s}")
-        _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
-        _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
-    st.caption("거래소 포지션 화면의 수량·평단 그대로 넣으면 저장됩니다(다시 들어와도 유지). 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
-_Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0), "dep_m": float(st.session_state.get("plan_dep", 10.0)),
-       **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
-_Pn["eq_ts"] = _time.time() if (_cap_ok or float(st.session_state.POS.get("equity", -1)) != float(equity)) else float(st.session_state.POS.get("eq_ts") or 0.0)   # 자본 마지막으로 고친 때 (0 = 기록 없음)
-if not st.session_state.get("_nf") and any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
-    st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
-MY = {}
-if pos_on:
-    for _s in COINS:
-        _p = _Pn[_s]; _sg = {"롱": 1.0, "숏": -1.0}.get(_p["dir"], 0.0)
-        MY[_s] = (_sg * _p["q"] if _p["q"] > 0 else 0.0, (_p["e"] or None) if _sg != 0 and _p["q"] > 0 else None)
-
-SWING = mode.startswith("스윙")
-MAKER = order.startswith("지정가")
-MTF = bool(mtf_on)
-SHAPE = bool(shape_on) and not SWING
-TRAP = bool(trap_on) and not SWING
-WAVE = bool(wave_on) and not SWING
-FLOW = bool(flow_on) and not SWING
-TRAIL = bool(trail_on) and not SWING
-EXCH = bool(ex_on) and not SWING
-VALUE = bool(val_on) and not SWING
-BOT = bool(bot_on) and not SWING
-import cycle_live as CYv
-CYS = CYv.state()
-WP = False   # 횡보면 ½: 11년 확인(2015~2021 처음 보는 기간)에서 나빠져 옵션 삭제 (cosmos.py · macro.py)
-
-
-@st.cache_data(ttl=600, show_spinner="4H 봉 읽는 중…")
-def load(symbol: str, slot: str = ""):      # slot = 지금 4H 칸 → 마감 직후엔 캐시를 기다리지 않고 바로 새 봉 (12-13: 최대 10분 늦던 문제)
-    df = data.drop_unclosed(data.fetch_candles(symbol, "4H", 1600), "4H")   # 주봉 26주 추세용 여유
-    v = RL.one(df)
-    v["src"] = data.SOURCE.get((symbol, "4H"), "Bitget")
-    try:
-        import wave_live as WL
-        v["wave"] = WL.state(df); v["wave_prev"] = WL.state(df.iloc[:-1]); v["f53"] = [f for f in (WL.fate53(df, 4.0), WL.fate53(df, 8.0)) if f]
-    except Exception:
-        v["wave"] = v["wave_prev"] = None; v["f53"] = []; v.setdefault("fail", []).append("파동")
-    try:
-        import cosmos_live as CL
-        v["er"] = CL.er_state(df); v["er_prev"] = CL.er_state(df.iloc[:-1])
-    except Exception:
-        v["er"] = v["er_prev"] = None
-    try:
-        import structure_live as STR
-        v["struct"] = STR.state(df)
-    except Exception:
-        v["struct"] = None
-    v["pos_prev"] = RL.one(df.iloc[:-1])["pos"]
-    try:
-        import trade_live as TL0
-        v["trail"] = TL0.trail_state(df); v["trail_prev"] = TL0.trail_state(df.iloc[:-1])
-    except Exception:
-        v["trail"] = v["trail_prev"] = None; v.setdefault("fail", []).append("추적 익절")
-    try:
-        import mtf_live as ML
-        v["mtf"] = ML.state(df)
-    except Exception:
-        v["mtf"] = None; v.setdefault("fail", []).append("흐름 정렬")
-    try:
-        import novel as N0
-        r0 = np.concatenate([[0.0], np.diff(np.log(df["close"].to_numpy(float)))]); v["cap"] = float(min(N0.TV / N0.sigma(r0)[-1], N0.LMAX))
-    except Exception:
-        v["cap"] = 0.0; v.setdefault("fail", []).append("돈의 흐름")
-    F = FN.frame(df)
-    v.update({"atr": float(F["atr"][-1]), "res": float(F["res"][-1]), "sup": float(F["sup"][-1]), "trig": RL.triggers(df)})
-    try:
-        import beartrap as BT, novel as N_
-        sg, _, stt = BT.signal(df)
-        r_ = np.concatenate([[0.0], np.diff(np.log(df["close"].to_numpy(float)))])
-        stt.update({"active": float(sg[-1]), "cap": float(min(N_.TV / N_.sigma(r_)[-1], N_.LMAX))})
-        v["trap"] = stt
-    except Exception:
-        v["trap"] = None
-    try:
-        import adaptive as AD, precision as PR_, novel as N2, fakes as FK
-        F2 = PR_.coin_frame(df)
-        g = int(AD.regimes(F2)[-1]); v["regime"] = AD.REG[g] if g >= 0 else None
-        base = N2.band(F2["d"] * F2["cap"], 0.15); x = PR_.pnl(base, F2, 0.0003); n_ = len(x)
-        segs = FK.segments(base); open_ = segs and segs[-1][2] == n_ and np.sign(base[-1]) != 0
-        done = segs[:-1] if open_ else segs
-        rets = [float(np.prod(1 + x[a + 1:b + 1]) - 1) for _, a, b in done]
-        streak = 0
-        for r_ in reversed(rets):
-            if r_ <= 0: streak += 1
-            else: break
-        v["fake_streak"] = streak
-        v["open_ret"] = float(np.prod(1 + x[segs[-1][1] + 1:]) - 1) if open_ else None
-    except Exception:
-        v["regime"] = v.get("regime"); v["fake_streak"] = None; v["open_ret"] = None
-    return df.iloc[-120:], v
-
-
-def load_shape(symbol: str):
-    return _load_shape(symbol)
-
-
-@st.cache_data(ttl=1800, show_spinner="일봉 모양 읽는 중…")
-def _load_shape(symbol: str):
-    import shape_model as SM
-    df = data.drop_unclosed(data.fetch_candles(symbol, "1D", 400), "1D")
-    return SM.state(df)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def fear_greed():
-    try:
-        import requests
-        d = requests.get("https://api.alternative.me/fng/", params={"limit": 2, "format": "json"}, timeout=10).json()["data"]
-        return int(d[0]["value"]), d[0]["value_classification"], int(d[1]["value"])
-    except Exception:
-        return None
-
-
-@st.cache_data(ttl=20, show_spinner=False)
-def live_px(symbol: str):
-    try:
-        t = data.ticker(symbol); return float(t["lastPr"]), float(t["bidPr"]), float(t["askPr"])
-    except Exception:
-        return None
-
-
-STEP = {"BTCUSDT": 0.0001, "ETHUSDT": 0.01}   # 비트겟 최소 주문 단위(수량)
-
-
-MIN_TARGET = 0.5   # 이보다 작은 목표(USDT)만 '방향 없음' → 관망
-HOLD_BAND = 0.30  # 같은 방향이고 목표와 차이가 지금 수량의 30% 미만이면 그대로 (12-13 research/band_test.py: 2016~ 연수익 +92%→+95%, 11년 중 9년 같거나 나음,
-                  # 체결 월 218→56회 — 자본이 커지면 수량을 지금 가격으로 바꿀 때 생기는 0.0001 BTC급 조정이 전체 할 일의 72%였음)
-def held(ref: float, tgt: float) -> float:
-    return ref if (ref and tgt and np.sign(ref) == np.sign(tgt) and abs(tgt - ref) < HOLD_BAND * abs(ref)) else tgt
-SIZE_FLOOR = 0.25  # 약한 신호의 수익 극대화 크기 = 앱 보통 크기의 ¼ (12-10 검증: ¼까지는 같은 낙폭 연수익 그대로, ½부터 줄어듦)
-TYP_POS = {"BTCUSDT": 0.1402, "ETHUSDT": 0.1024}   # 앱 보통 포지션 크기 (|pos| 중앙, 2016~2026)
-
-
-def sfloor(notional: float, k: float, sym: str) -> float:
-    """방향은 있는데 목표가 보통 크기의 ¼보다 작으면 ¼로 올림 (관망으로 거르지 않음). 0.5 USDT 미만은 방향 없음."""
-    if abs(notional) < MIN_TARGET:
-        return 0.0
-    return float(np.sign(notional) * max(abs(notional), SIZE_FLOOR * TYP_POS.get(sym, 0.12) * k))
-
-
-def qty(notional: float, price: float, step: float) -> float:
-    """주문 가능한 수량(부호 포함): 거래소 단위로 반올림. 거래소 최소 주문(5 USDT·최소 단위)보다 작으면 그 최소로
-    (자본이 아주 작을 때만 해당 — 보통은 sfloor가 먼저 ¼ 크기로 올림). 목표가 0.5 USDT 미만일 때만 0."""
-    notional = float(np.clip(notional, -NCAP, NCAP)) if "NCAP" in globals() else notional
-    if abs(notional) < MIN_TARGET:
-        return 0.0
-    q = round(abs(notional) / price / step) * step
-    q_min = max(step, np.ceil(MIN_NOTIONAL / price / step - 1e-9) * step)
-    return float(np.sign(notional) * round(max(q, q_min) / step) * step)
-
-
-def todo(cur: float, tgt: float, price: float, step: float, nm: str) -> str:
-    """현재 수량 → 목표 수량: 할 일 (수량은 거래소 단위로 반올림된 값)."""
-    cur, tgt = qty(cur, price, step), qty(tgt, price, step)
-    side = lambda x: "롱" if x > 0 else "숏"
-    f = lambda x: f"{abs(x):.{max(0, -int(np.floor(np.log10(step))))}f} {nm}"
-    if cur == 0 and tgt == 0: return "없음 (관망)"
-    if cur == 0: return f"{side(tgt)} 진입 {f(tgt)}"
-    if tgt == 0: return f"{side(cur)} 청산"
-    if np.sign(cur) != np.sign(tgt): return f"{side(cur)} 청산 → {side(tgt)} {f(tgt)} 진입"
-    if abs(tgt - cur) < step / 2: return "유지"
-    return f"{side(cur)} {'늘리기' if abs(tgt) > abs(cur) else '줄이기'} → {f(tgt)}"
-
-
-def chart(df, v):
-    fig = go.Figure(go.Candlestick(x=df.index.tz_convert("Asia/Seoul"), open=df["open"], high=df["high"], low=df["low"], close=df["close"],
-                                   increasing_line_color="#2e9e5b", decreasing_line_color="#d64545", name=""))
-    stv = v.get("struct")
-    if stv:
-        lo_, hi_ = float(df["low"].min()), float(df["high"].max()); pad = 0.15 * (hi_ - lo_)
-        z0, z1 = stv["s3"]["zone"]
-        if stv["s3"]["r"] < 0.7: fig.add_hrect(y0=min(z0, z1), y1=max(z0, z1), fillcolor="#2e9e5b", opacity=0.08, line_width=0, annotation_text="받침 구역", annotation_position="top right")
-        _k = 0
-        for x in stv["levels"]:
-            if x["role"] != "방아쇠" or not (lo_ - pad <= x["price"] <= hi_ + pad): continue
-            strong = x["kind"] in ("origin", "pw", "eq", "extreme")
-            fig.add_hline(y=x["price"], line_dash="dash" if strong else "dot", line_width=1.6 if strong else 0.8, line_color="#b45309" if strong else "#9ca3af",
-                          annotation_text=f"{x['what'].split(' · ')[0].split(' (')[0]} {x['price']:,.1f}" if strong else "", annotation_position=("bottom left", "top right")[_k % 2])
-            _k += strong
-        for t in stv.get("trend_lines", []):
-            if t["x0"] >= df.index[0] and lo_ - pad <= t["y1"] <= hi_ + pad:
-                fig.add_trace(go.Scatter(x=[t["x0"].tz_convert("Asia/Seoul"), t["x1"].tz_convert("Asia/Seoul")], y=[t["y0"], t["y1"]], mode="lines", line=dict(color="#9ca3af", width=1, dash="dot"), hoverinfo="skip"))
-    else:
-        for lv, nm, col in ((v["res"], "저항", "#d64545"), (v["sup"], "지지", "#2e9e5b")):
-            if np.isfinite(lv):
-                fig.add_hline(y=lv, line_dash="dot", line_color=col, annotation_text=f"{nm} {lv:,.1f}", annotation_position="top left")
-    fig.update_layout(height=320, margin=dict(l=5, r=5, t=10, b=5), xaxis_rangeslider_visible=False, showlegend=False)
-    return fig
-
-
-@st.cache_data(ttl=1800, show_spinner="일봉 읽는 중…")
-def load_swing(symbol: str):
-    import swing_live as SL
-    df = data.drop_unclosed(data.fetch_candles(symbol, "1D", 500), "1D")
-    return df.iloc[-240:], SL.state(df)
-
-
-def chart_swing(df, v):
-    fig = go.Figure(go.Candlestick(x=df.index.tz_convert("Asia/Seoul"), open=df["open"], high=df["high"], low=df["low"], close=df["close"],
-                                   increasing_line_color="#2e9e5b", decreasing_line_color="#d64545", name=""))
-    fig.add_hline(y=v["hi20"], line_dash="dot", line_color="#2e9e5b", annotation_text=f"20일 최고 {v['hi20']:,.1f} (넘으면 돌파 롱)", annotation_position="top left")
-    fig.add_hline(y=v["lo50"], line_dash="dot", line_color="#d64545", annotation_text=f"50일 최저 {v['lo50']:,.1f}", annotation_position="bottom left")
-    fig.update_layout(height=320, margin=dict(l=5, r=5, t=10, b=5), xaxis_rangeslider_visible=False, showlegend=False)
-    return fig
-
-
-def render_journal(box=None):
-    with (box or st).expander("△ 매매 일지", expanded=False):
-        j = pd.read_csv(JOURNAL, encoding="utf-8") if JOURNAL.exists() else pd.DataFrame(columns=JCOLS)
-        with st.form("jform", clear_on_submit=True):
-            f1, f2, f3, f4 = st.columns(4)
-            s_ = f1.selectbox("코인", list(COINS.values())); sd = f2.selectbox("방향", ["롱", "숏", "모의 롱", "모의 숏"])
-            en = f3.number_input("진입가", 0.0, step=1.0); ex = f4.number_input("청산가", 0.0, step=1.0)
-            g1, g2 = st.columns(2)
-            q = g1.number_input("수량(코인)", 0.0, format="%.4f"); note = g2.text_input("메모")
-            if st.form_submit_button("기록"):
-                sign = 1 if "롱" in sd else -1
-                pnl = sign * (ex - en) * q if ex > 0 else 0.0
-                j = pd.concat([j, pd.DataFrame([[pd.Timestamp.now(tz="Asia/Seoul").strftime("%Y-%m-%d %H:%M"), s_, sd, en, ex, q, round(pnl, 4), note]], columns=JCOLS)])
-                j.to_csv(JOURNAL, index=False, encoding="utf-8")
-        if len(j):
-            st.dataframe(j.tail(20), hide_index=True, width="stretch")
-            st.caption(f"누적 손익 {j['pnl_usdt'].sum():+,.2f} USDT · 기록 {len(j)}건")
-
-
-st.title("△")
-if SWING:
-    st.caption("스윙 모드: 하루 한 번(일봉 마감 새벽 01시 KST, 아침에 확인하면 됨) → 비중이 바뀌었을 때만 조정. 숏은 하지 않음. 수익을 보장하지 않습니다.")
-    for sym, nm in COINS.items():
-        try:
-            dfs, sv = load_swing(sym)
-        except Exception as e:
-            st.warning(f"{nm} 일봉 오류: {e}"); continue
-        w = sv["weight"]; nt = equity * w / len(COINS)
-        n_long = sum(sv["votes"].values())
-        st.subheader(f"△ {nm}  ${sv['close']:,.1f}")
-        a, b, c_ = st.columns(3)
-        a.metric("판정", "관망 (현금)" if w == 0 else f"롱 {w:.0%}", f"12개 규칙 중 {n_long}개 롱 → 0·50·100% 중 {w:.0%}", delta_color="off")
-        b.metric("지금 들고 있을 포지션", (f"롱 {nt:,.0f} USDT" if nt >= MIN_NOTIONAL else ("없음" if nt == 0 else "5 USDT 미만 → 없음")),
-                 f"레버리지 1배 기준 (최대 2배)", delta_color="off")
-        c_.metric("50일 / 200일 수익", f"{sv['ret50']:+.0%} / {sv['ret200']:+.0%}", f"마지막 조정 {sv['last_change'][:10]} ({sv['prev_weight']:.0%}→{w:.0%})", delta_color="off")
-        st.caption("롱 규칙: " + ", ".join(k for k, x in sv["votes"].items() if x) + " · 현금 규칙: " + (", ".join(k for k, x in sv["votes"].items() if not x) or "없음"))
-        st.plotly_chart(chart_swing(dfs, sv), width="stretch", key=f"sw_{sym}")
-    with st.expander("△ 스윙 규칙과 검증 (8년, 2018-07~2026-11)", expanded=False):
-        st.markdown("""
-- **비중** = 아래 12개 규칙 중 '롱'인 비율 → 3단계(25% 미만 0%, 75% 미만 50%, 그 이상 100%). 하나를 고르지 않고 평균 (과최적 방지). BTC·ETH에 자본 반씩. 조정은 코인당 연 16회 정도.
-  반전확인 10·15·20·25·30% (저점에서 그만큼 오르면 롱, 고점에서 그만큼 내리면 현금) · 신고가 돌파 20·50·100일 · 장기방향 50·100·200일 · 방향합의
-- **숏은 안 함**: 스윙 기간(몇 주~몇 달)으로 숏을 하면 8년 누적 숏 수익 −42%. 코인은 급락 뒤 급반등이 커서, 느린 규칙이 하락을 확인할 즈음엔 이미 많이 빠진 뒤였음. 만장일치 약세일 때만 숏해도 −12%. **숏은 4시간 모드에서** (5년 숏 부분 연 +4%, 2022년 +7%·2026년 +11%).
-- **주의 — 최근 5년(2021-10~)만 보면 연 −3%, 낙폭 −58%** (8년 성적은 2019~2021 상승장 덕분). 같은 5년 4시간 모드는 연 +15%, 낙폭 −20% (펀딩비 반영).
-
-| 8년 검증 (BTC·ETH 반반, 1배) | 연 수익 | 최대 낙폭 | 샤프 (전반/후반) |
-|---|---|---|---|
-| **스윙 롱만 3단계** | **+42%** | **−55%** | 1.01 (1.26 / 0.68) |
-| 같은 것, 펀딩비 연 10% 반영 | +34% | −58% | 0.87 (1.14 / 0.49) |
-| 그냥 보유 (선물, 펀딩 반영) | +17% | −78% | 0.57 |
-| 그냥 보유 (현물) | +29% | −76% | 0.72 |
-| 스윙 ×2 레버리지 | 약 +65% | 약 −81% | 같음 |
-
-- 이득의 대부분은 큰 하락장을 피한 것(2018년 −4% vs 보유 −64%, 2022년 −36% vs −66%). 후반 4년만 보면 그냥 보유와 비슷함.
-- 고점·저점은 지나고 나서야 확인됨: 20% 되돌림 확인이면 BTC 상승 스윙 평균 +97% 중 실제 +31%, 스윙의 59%는 손실로 끝남 (큰 스윙 몇 개가 전체 수익).
-- 한 번 들어간 뒤 최대 33~45%까지 역행한 적 있음 → 레버리지 2.2배를 넘으면 청산됐을 거래가 있었음. **1배 권장, 최대 2배.**
-- 롱만 하는 방식이라 **현물로 해도 됨** → 펀딩비 없음, 청산 없음. 선물로 하면 펀딩비만큼(연 약 8%p) 깎임.
-""")
-    render_journal()
-    st.stop()
-
-st.caption("4시간 마감(01·05·09·13·17·21시) 뒤 확인 · 마감가로만 실행 (봉 중간 즉시 실행은 11년 검증에서 손해) · 같은 방향이면 목표와 30% 미만 차이는 그대로 · 수익 보장 없음")
-
-def f53_txt(f, sym):
-    """5파·3파 판별 한 줄 (wave_live.fate53, 종가 기준)."""
-    nm = "중파동" if f["k"] == 4.0 else "대파동"; u = f["s"] > 0; w, o = ("상승", "하락") if u else ("하락", "상승")
-    up, dn = ("위", "아래") if u else ("아래", "위"); q = lambda x: f"{x:,.0f}"; br = "넘음" if u else "깸"
-    stt = f["state"]
-    if stt == "미결":
-        return f"{nm} {w} 5파 끝 {q(f['v5'])}로 셈 · 사실은 3파일 확률 {f['p3']:.0%} · {q(f['v5'])} {up} 마감 = 3파 확정(따라가기) · {q(f['v4'])} {dn}는 약한 신호"
-    if stt == "3파 확정":
-        return f"{nm} {w} '5파' 끝 {q(f['v5'])} {br}({f['ago']}봉 전) → 사실은 3파 · 11년: 뒤 7일 {w} 쪽 평균 5% (맞음 55%)"
-    if stt == "대기":
-        return f"{nm} {w} 5파 끝 판정({q(f['v4'])} 이탈) 뒤 대기 · {q(f['v5'])} {up} = {w} 재개 / {q(f['v0'])} {dn} = {o} 전환 · 그 사이 신호는 약함"
-    if stt == "추세 재개":
-        return f"{nm} {w} 5파 끝 판정 뒤 {q(f['v5'])} 다시 {br}({f['ago']}봉 전) → {w} 재개 · 11년: 뒤 7일 {w} 쪽 평균 7% (맞음 59%)"
-    return f"{nm} {w} 5파 시작점 {q(f['v0'])} 이탈({f['ago']}봉 전) → {o} 전환 · 11년: 뒤 7일 {o} 쪽 평균 6% (맞음 62%)"
-
-
-def render_diag(expanded=False, box=None):
-    """접속 진단: 어느 시세 서버가 되는지, 어떤 버전으로 돌고 있는지."""
-    with (box or st).expander("△ 접속 진단", expanded=expanded):
-        if st.button("지금 다시 검사", key="diag_btn"):
-            st.cache_data.clear()
-        import sys, platform, time as _t, requests as _rq
-        tests = [("비트겟 (기본)", "https://api.bitget.com/api/v2/mix/market/ticker", {"symbol": "BTCUSDT", "productType": "USDT-FUTURES"}),
-                 ("OKX (1차 대체)", "https://www.okx.com/api/v5/market/ticker", {"instId": "BTC-USDT-SWAP"}),
-                 ("코인베이스 (2차 대체)", "https://api.exchange.coinbase.com/products/BTC-USD/ticker", None),
-                 ("공포·탐욕 지수", "https://api.alternative.me/fng/", {"limit": 1})]
-        out = []
-        for nm_, url, p in tests:
-            t0 = _t.time()
-            try:
-                r = _rq.get(url, params=p, timeout=8, headers={"User-Agent": "btceth-app"})
-                out.append((nm_, "되는 중" if r.status_code == 200 else f"막힘 (HTTP {r.status_code})", f"{(_t.time() - t0) * 1000:.0f} ms", r.text[:80].replace("\n", " ")))
-            except Exception as e:
-                out.append((nm_, "접속 실패", "-", str(e)[:80]))
-        st.dataframe(pd.DataFrame(out, columns=["시세 서버", "상태", "응답", "내용 앞부분"]), hide_index=True, width="stretch")
-        used = {COINS[s]: (rows[s][1].get("src", "?") if s in rows else "불러오기 실패") for s in COINS}
-        st.caption("지금 화면에 쓴 시세: " + " · ".join(f"{k} {v_}" for k, v_ in used.items()))
-        import importlib.metadata as _md
-        vers = []
-        for pk in ("streamlit", "pandas", "numpy", "plotly", "scikit-learn", "scipy", "requests"):
-            try: vers.append(f"{pk} {_md.version(pk)}")
-            except Exception: vers.append(f"{pk} 없음")
-        st.caption(f"파이썬 {platform.python_version()} · " + " · ".join(vers))
-        st.caption("셋 다 '막힘'이면 그 서버에서 시세를 못 받는 것 → 내 PC에서 실행. 하나라도 '되는 중'이면 자동으로 그걸 씀.")
-
-
-rows = {}
-errs = {}
-for sym, nm in COINS.items():
-    try:
-        rows[sym] = load(sym, str((pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=20)).floor("4h")))
-        if rows[sym][1].get("fail"): load.clear()                          # 12-14: 실패한 계산을 10분 캐시하면 '새로고침'이 소용없음
-    except Exception as e:
-        errs[nm] = str(e)
-        st.warning(f"{nm} 데이터 오류: {e}")
-if errs:
-    render_diag(expanded=True)
-_alt = {COINS[s]: rows[s][1].get("src", "") for s in rows if not str(rows[s][1].get("src", "Bitget")).startswith("Bitget")}
-if _alt:
-    st.caption("시세 대체 · " + " · ".join(f"{k} {v_.split(' (')[0]}" for k, v_ in _alt.items()) + " (비트겟 막힘)")
-tab_trade, tab_gain, tab_info = st.tabs(["△ 매매", "△ 내 수익", "△ 근거·검증"])
-tab_info.markdown("**△ 참고 지표**")
-
-@st.cache_data(ttl=3600, show_spinner="일봉(거시) 읽는 중…")
-def load_macro(symbol: str):
-    import macro_live as MCL
-    dd = data.drop_unclosed(data.fetch_candles(symbol, "1D", 700), "1D")
-    return MCL.state(dd)
-
-
-MAC = {}
-for _s, _n in COINS.items():
-    try:
-        MAC[_n] = load_macro(_s)
-    except Exception:
-        MAC[_n] = None
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_dom():
-    import dominance_live as DL
-    return DL.state()
-
-
+# 앱을 켜둔 채 엔진 파일만 바뀌면 예전 엔진이 메모리에 남음 → 디스크 버전이 다르면 자동으로 다시 불러옴
+_reloaded = False
 try:
-    DOM = load_dom()
-except Exception:
-    DOM = None
-@st.cache_data(ttl=1800, show_spinner="돈의 흐름 읽는 중…")
-def load_flow():
-    import flow_live as FLv
-    return FLv.state()
-
-
-try:
-    FLW = load_flow()
-except Exception:
-    FLW = None
-if FLW:
-    import flow_live as FLv
-    _sc = np.mean([FLW[c]["score"] for c in ("BTC", "ETH")])
-    tab_info.caption(f"돈의 흐름 {FLv.label(_sc)} · 테더 {FLW['usdt']:.4f} ({FLW['usdt_z']:+.1f}σ) · 코인베이스 프리미엄 BTC {FLW['BTC']['prem3']:+.2%} ({FLW['BTC']['prem_z']:+.1f}σ) · "
-               f"ETH {FLW['ETH']['prem3']:+.2%} ({FLW['ETH']['prem_z']:+.1f}σ)" + (" — 크기에 반영" if FLOW else " — 설정에서 꺼짐"))
-@st.cache_data(ttl=6 * 3600, show_spinner="거래소 입출금 읽는 중…")
-def load_onchain():
-    import onchain_live as OCv
-    return OCv.state()
-
-
-try:
-    OCH = load_onchain()
-except Exception:
-    OCH = None
-if OCH:
-    tab_info.caption("거래소 30일 입출금(유통량 대비) · " + " · ".join(f"{c_} {'순유출' if OCH[c_]['pct30'] < 0 else '순입금'} {abs(OCH[c_]['pct30']):.2f}% ({OCH[c_]['z']:+.1f}σ)" for c_ in ("BTC", "ETH"))
-                     + f" · {OCH['BTC']['t']} 기준" + (" — 크기에 반영" if EXCH else " — 표시만 (설정에서 켤 수 있음)"))
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def load_rp(coin: str):
-    import value_live as VLv
-    r = VLv.fetch_rp(coin)
-    if r is None:
-        raise RuntimeError("실현가 API 실패")   # 실패는 캐시하지 않음 (다음 접속 때 다시 시도)
-    return r
-
-
-import value_live as VLv
-VAL = {}
-for _s, _n in COINS.items():
-    if _s in rows:
-        try:
-            _rp = load_rp(_n)
-        except Exception:
-            _rp = None
-        VAL[_n] = VLv.state(_n, rows[_s][0], _rp)
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_d1(symbol: str):
-    return data.drop_unclosed(data.fetch_candles(symbol, "1D", 400), "1D")
-
-
-import bottom_live as BLv
-BOTS = {}
-for _s, _n in COINS.items():
-    if _s in rows:
-        try:
-            _d1 = load_d1(_s)
-        except Exception:
-            _d1 = None
-        BOTS[_n] = BLv.state(_n, rows[_s][0], _d1, VAL[_n]["rp"] if VAL.get(_n) else None)
-if any(VAL.values()):
-    tab_info.caption("가치 구간 (MVRV = 어제 종가 ÷ 실현가) · " + " · ".join(f"{n_} {s_['mvrv']:.2f} (실현가 {s_['rp']:,.0f}, {s_['src']})" for n_, s_ in VAL.items() if s_)
-                     + (" — 숏 줄임·가치 롱에 반영" if VALUE else " — 표시만 (설정에서 켤 수 있음)"))
-tab_info.caption(f"반감기 사이클: {CYS['halving']} 반감기 뒤 {CYS['days']}일 · {CYS['name']} · 다음 반감기 {CYS['next']} 무렵 · 이 국면 앱 역사 샤프 {CYv.SHARPE[CYS['phase']]:.2f}"
-                 + " — 표시만 (국면별 크기 조절은 교차 검토에서 기각)")
-_fg = fear_greed()
-_top = []
-if any(MAC.values()):
-    _top.append("거시 " + " · ".join(f"{n} {m['label']}" for n, m in MAC.items() if m))
-if _fg:
-    _kr = {"Extreme Fear": "극단 공포", "Fear": "공포", "Neutral": "중립", "Greed": "탐욕", "Extreme Greed": "극단 탐욕"}.get(_fg[1], _fg[1])
-    _top.append(f"공포·탐욕 {_fg[0]} {_kr}")
-if _top:
-    tab_info.caption(" │ ".join(_top) + " — 참고 (매매엔 안 씀)")
-# 배지 색: (배경, 테두리, 왼쪽 강조선·글자색, 표시) — 은은한 바탕 + 진한 글자
-BADGE = {"롱": ("#f0f8f3", "#d3eadb", "#1f7a45", "롱 ▲"), "숏": ("#fcf2f2", "#f1d4d4", "#b23b3b", "숏 ▼"), "관망": ("#f5f6f8", "#e3e6ea", "#5b6270", "관망 ―")}
-top_box = tab_trade.container()
-SUMM = []
-badge_cols = tab_trade.columns(len(COINS))
-exp_box = tab_trade.container(); detail_box = tab_trade.container()
-try:
-    with open(STATE / "flow_cases.json", encoding="utf-8") as _fh:
-        CASES = json.load(_fh)["pool"]
-except Exception:
-    CASES = {}
-
-
-try:
-    with open(STATE / "fake_runs.json", encoding="utf-8") as _fh:
-        FAKE_RUNS = json.load(_fh)
-except Exception:
-    FAKE_RUNS = {}
-try:
-    with open(STATE / "topdown_result.json", encoding="utf-8") as _fh:
-        TOPDOWN = json.load(_fh)["table"]
-except Exception:
-    TOPDOWN = {}
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def funding_rate(sym: str):
-    """지금 8시간 펀딩비 (비트겟, 막히면 OKX). +면 롱이 숏에게 냄."""
-    import requests
-    try:
-        d = requests.get("https://api.bitget.com/api/v2/mix/market/current-fund-rate", params={"symbol": sym, "productType": "usdt-futures"}, timeout=10).json()["data"][0]
-        return float(d["fundingRate"])
-    except Exception:
-        try:
-            return float(requests.get("https://www.okx.com/api/v5/public/funding-rate", params={"instId": sym.replace("USDT", "-USDT-SWAP")}, timeout=10).json()["data"][0]["fundingRate"])
-        except Exception:
-            return None
-
-
-def chip(t, tone=0):
-    col = {1: ("#1f7a45", "#e3f2e8"), -1: ("#b23b3b", "#f8e3e3"), 0: ("#4b5563", "#eef0f3")}[int(np.sign(tone))]
-    return f'<span style="display:inline-block;margin:3px 4px 0 0;padding:1px 8px;border-radius:10px;background:{col[1]};color:{col[0]};font-size:0.78rem;white-space:nowrap">{t}</span>'
-
-
-def badge(nm, price, word, strength, qty_line, action, sub, preview, lines, chips="", entry=""):
-    bg, bd, ac, label = BADGE[word]
-    ln = "".join(f'<div style="margin-top:2px">{x}</div>' for x in lines)
-    return (f'<div style="border-radius:12px;padding:12px 14px 10px 14px;margin-bottom:12px;background:{bg};border:1px solid {bd};border-left:5px solid {ac};color:#374151;line-height:1.45">'
-            f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">'
-            f'<span style="font-size:1.5rem;font-weight:700;color:{ac}">{label}<span style="font-size:0.85rem;font-weight:500;color:#6b7280"> {strength}</span></span>'
-            f'<span style="font-size:0.95rem;color:#1f2937;font-weight:600;white-space:nowrap">{nm} {price}</span></div>'
-            f'<div style="font-size:0.95rem;font-weight:600;color:#1f2937">{qty_line}</div>'
-            f'<div style="margin-top:8px;padding:8px 10px;background:#ffffffdd;border-radius:8px;border:1px solid {bd}">'
-            f'<div style="font-size:0.72rem;color:#6b7280;margin-bottom:2px">지금 할 일 · {sub}</div>{action}'
-            + (f'<div style="font-size:0.76rem;color:#6b7280;margin-top:3px">{entry}</div>' if entry else "") + '</div>'
-            f'<div style="margin-top:8px;font-size:0.86rem;color:#1f2937">{preview}</div>'
-            + (f'<div style="margin-top:3px;font-size:0.84rem;color:#1f2937">{ln}</div>' if ln else "")
-            + (f'<div style="margin-top:7px">{chips}</div>' if chips else "") + '</div>')
-
-
-def desc(q, nm, dq):
-    return "없음" if q == 0 else f"{'롱' if q > 0 else '숏'} {abs(q):.{dq}f} {nm}"
-
-
-for i_c, (sym, nm) in enumerate(COINS.items()):
-    if sym not in rows:
-        continue
-    df, v = rows[sym]
-    k = equity * mult / len(COINS)
-    sv = None
-    if SHAPE:
-        try:
-            sv = load_shape(sym)
-        except Exception as e:
-            st.warning(f"{nm} 일봉 모양 오류: {e} — 4시간 방식만 사용")
-    sp0 = 0.5 * sv["pos"] if sv else 0.0
-    fl = (__import__("flow_live").W * FLW[nm]["s"] * v.get("cap", 0.0)) if (FLOW and FLW and nm in FLW) else 0.0   # 돈의 흐름 주머니
-    exs = (__import__("onchain_live").W * OCH[nm]["s"] * v.get("cap", 0.0)) if (EXCH and OCH and nm in OCH) else 0.0   # 거래소 순유출 주머니 (시험)
-    sp = sp0 + fl + exs
-    wt = 0.5 if sv else 1.0
-    tr_ = v.get("trap") or {}
-    tp = tr_.get("active", 0.0) * tr_.get("cap", 0.0) if TRAP else 0.0                 # 지금 베어트랩 몫
-    tp_next = tr_.get("cap", 0.0) if (TRAP and tr_.get("active_left", 0) >= 2) else 0.0   # 다음 마감 뒤에도 남는 몫
-    import mtf_live as ML
-    mstate = v.get("mtf") if (MTF and not SWING) else None
-    fx = (lambda p: ML.factor(float(np.sign(p)), mstate)[0]) if mstate else (lambda p: 1.0)
-    import cosmos_live as CL
-    ers = v.get("er") if WP else None
-    wf = CL.factor(ers)                                                   # 지금 봉 기준 직진 1 / 횡보 ½
-    wfx = (lambda r: CL.factor(ers, CL.mid(r))) if ers else (lambda r: 1.0)
-    import wave_live as WL
-    wvf = (lambda p: WL.factor(v.get("wave"), float(np.sign(p)))) if WAVE else (lambda p: 1.0)
-    wvr = (lambda r: WL.factor(v.get("wave"), float(np.sign(r["pos"])), CL.mid(r))) if WAVE else (lambda r: 1.0)   # 그 가격에 마감하면 (꼭짓점 되돌아 넘으면 해제)
-    import trade_live as TL
-    KNAME = getattr(TL, "NAME", {"익절": "전부 익절", "손절": "전부 손절"})   # 예전 trade_live.py여도 동작
-    trl = v.get("trail") if TRAIL else None
-    tfx = (lambda raw, price=None: TL.factor(trl, float(np.sign(raw)), price)) if trl else (lambda raw, price=None: 1.0)
-    _raw = k * (wt * v["pos"] * fx(v["pos"]) * wf * wvf(v["pos"]) + sp + tp)
-    vs = VAL.get(nm) if VALUE else None                                  # 가치 구간 보정 (깊은 바닥: 숏 줄임 + 작은 롱)
-    bsl = k * BOTS[nm]["sleeve"] if (BOT and BOTS.get(nm)) else 0.0       # 바닥 확인 롱 몫 (시험)
-    notional0 = VLv.adjust(_raw * tfx(_raw), k, vs) + bsl
-    notional = sfloor(notional0, k, sym)                                  # 약한 신호도 거르지 않고 수익 극대화 크기(보통의 ¼)까지
-    px = live_px(sym); last = px[0] if px else v["close"]
-    stp = STEP[sym]; dq = max(0, -int(np.floor(np.log10(stp))))
-    q_now = qty(notional, last, stp); has = q_now != 0
-    side = ("숏" if q_now < 0 else "롱") if has else ""
-    close_t = (pd.Timestamp(v["time"]) + pd.Timedelta(hours=4)).tz_convert("Asia/Seoul")
-    next_t = close_t + pd.Timedelta(hours=4)
-    pf = 2 if sym == "ETHUSDT" else 1
-    entry = ""
-    if has and px:
-        ent = px[2] if q_now < 0 else px[1]
-        entry = (f"{'매도1호가' if q_now < 0 else '매수1호가'} {ent:,.{pf}f} 지정가" if MAKER else "시장가") + f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_now)*last/LEV_SET:,.0f} USDT"
-        if abs(notional) > 1.01 * abs(notional0):
-            entry += f" · 신호 약함 → 수익 극대화 크기(보통의 ¼)로 올림 ({abs(notional0):,.0f}→{abs(notional):,.0f} USDT)"
-    tab_info.markdown(f"**△ {nm} 참고**")
-    # 다음 마감 기준 가장 가까운 '할 일이 생기는' 가격 (위·아래)
-    T = CL.split_rows(v["trig"], ers) if ers else v["trig"]
-    if WAVE: T = WL.split_rows(T, v.get("wave"))
-    if trl: T = TL.split_rows(T, trl)
-    raw_of = lambda r: k * (wt * r["pos"] * fx(r["pos"]) * wfx(r) * wvr(r) + sp + tp_next)
-    tgt_of = lambda r: sfloor(VLv.adjust(raw_of(r) * tfx(raw_of(r), CL.mid(r)), k, vs) + bsl, k, sym)
-    up = dn = None
-    # 기준 포지션: 내 입력 또는 '직전 마감 목표를 그대로 따랐다'
-    _rawp = k * (wt * v["pos_prev"] * fx(v["pos_prev"]) * CL.factor(v.get("er_prev") if WP else None) * (WL.factor(v.get("wave_prev"), float(np.sign(v["pos_prev"]))) if WAVE else 1.0) + sp + tp)
-    q_prev = qty(sfloor(VLv.adjust(_rawp * (TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) if TRAIL else 1.0), k, vs) + bsl, k, sym), last, stp)
-    def app_entry(q):
-        for st_ in (v.get("trail"), v.get("trail_prev")):
-            if st_ and st_.get("dir") and np.sign(q) == st_["dir"]: return st_["c0"], st_["t0"]
-        return None, None
-    mine = MY.get(sym) if MY else None
-    if mine is not None:
-        ref_q, ref_e = (float(round(mine[0] / stp) * stp) if mine[0] else 0.0), mine[1]; ref_src = "내 입력"   # 실제 보유 그대로 (상한으로 자르지 않음)
-    else:
-        ref_q = q_prev; ref_e, _t0 = app_entry(q_prev); ref_src = "앱 기준"
-    _hb = held if mine is not None else (lambda a_, b_: b_)                 # 허용 폭은 내 포지션 모드에서만 (앱 기준 모드는 쌓이지 않게)
-    q_do = _hb(ref_q, q_now)                                              # 실제로 들고 있을 수량 (작은 차이는 그대로)
-    kind, ktxt = TL.classify(ref_q, q_do, last, ref_e, stp, nm)
-    if q_do == ref_q and abs(q_now - ref_q) > stp / 2:
-        ktxt += f" <span style='font-size:0.8rem;color:#6b7280'>· 앱 목표 {abs(q_now):.{dq}f}와 차이 {abs(q_now - ref_q) / abs(ref_q):.0%} → 30% 미만은 그대로</span>"
-    if mine is not None and ref_q and not ref_e and kind in ("익절", "부분익절"):          # 평단이 없으면 익절인지 손절인지 모름
-        kind = {"익절": "정리", "부분익절": "부분정리"}[kind]; ktxt += " · 평단을 넣으면 익절/손절로 표시"
-    elif mine is not None and ref_q and not ref_e and kind == "뒤집기":
-        ktxt = ktxt.replace(" 익절", " 정리").replace(" 손절", " 정리")
-    _fail = []                                                             # 12-13: 켜 둔 부품의 자료를 못 받으면 조용히 빠져 목표가 틀어짐 → 보류
-    _vf_ = set(v.get("fail", []))                                         # load() 안에서 실패한 부품 (자료 없음과 '해당 없음'을 구분)
-    if FLOW and ("돈의 흐름" in _vf_ or not (FLW and nm in FLW)): _fail.append("돈의 흐름")
-    if TRAIL and "추적 익절" in _vf_: _fail.append("추적 익절")
-    if MTF and not SWING and "흐름 정렬" in _vf_: _fail.append("흐름 정렬")
-    if WAVE and "파동" in _vf_: _fail.append("파동")
-    if _fail:
-        q_do = ref_q; kind = "보류"; has = q_do != 0; side = ("숏" if q_do < 0 else "롱") if has else ""
-        ktxt = f"{'·'.join(_fail)} 자료를 못 받음 → 목표가 틀릴 수 있어 <b>지금 포지션 그대로</b> · 몇 분 뒤 새로고침 (계속되면 △ 근거·검증의 접속 진단)"
-    if st.session_state.get("_nf"):                                        # 저장값 확인 전 → 주문 지시 보류
-        q_do = ref_q; kind = "보류"; has = q_do != 0; side = ("숏" if q_do < 0 else "롱") if has else ""
-        ktxt = "저장된 자본·포지션을 아직 확인 안 함 → 맨 위 안내대로 비트겟과 맞춘 뒤 버튼을 누르면 지시가 나옵니다"
-    if px and MAKER and abs(q_do - ref_q) > 1e-12:         # 주문 방향 = 바뀌는 쪽 (숏 줄이기 = 사기 → 매수1호가)
-        _buy = q_do - ref_q > 0
-        entry = f"{'매수1호가' if _buy else '매도1호가'} {(px[1] if _buy else px[2]):,.{pf}f} 지정가 {'사기' if _buy else '팔기'}" + (f" · {LEV_SET}배 {MARGIN} · 증거금 약 {abs(q_do)*last/LEV_SET:,.0f} USDT" if has else "")
-    if kind in ("부분익절", "익절") and trl and TL.factor(v.get("trail_prev"), float(np.sign(_rawp))) == 1.0 and TL.factor(trl, float(np.sign(_raw))) < 1.0:
-        ktxt += " · 최고점 대비 2ATR 되돌림"
-    # 진입 뒤 평단 (다음 마감 판정용)
-    if mine is not None and mine[1] and np.sign(mine[0]) == np.sign(q_now): e_now, e_src = mine[1], "내 평단"
-    elif mine is not None: e_now, e_src = last, "지금 가격"                 # 내 포지션 기준: 새로 들어가면 지금 가격이 평단
-    else:
-        e_now, _t0 = app_entry(q_now); e_src = "앱 기준 평단"
-        if e_now is None: e_now, e_src = last, "지금 가격"
-    lines = []
-    for r in T:
-        tg = _hb(q_do, qty(tgt_of(r), last, stp))
-        if abs(tg - q_do) < stp / 2: continue
-        if r["lo"] >= v["close"] - 1e-9 and (up is None or r["lo"] < up[0]): up = (r["lo"], tg, r)
-        if r["hi"] <= v["close"] + 1e-9 and (dn is None or r["hi"] > dn[0]): dn = (r["hi"], tg, r)
-    tf_now = tfx(_raw)
-    for edge, arrow, word_ in ((up, "▲", "위"), (dn, "▼", "아래")):
-        if edge and np.isfinite(edge[0]):
-            kd, tx = TL.classify(q_do, edge[1], edge[0], e_now, stp, nm)
-            if kd in ("부분익절", "익절") and trl and np.sign(raw_of(edge[2])) == trl.get("dir") and tfx(raw_of(edge[2]), CL.mid(edge[2])) < tf_now:
-                tx += " · 최고점 대비 2ATR 되돌림" + (" (½이 최소 주문 단위보다 작아 전량)" if (edge[1] == 0 and abs(tgt_of(edge[2])) > 0.5) else "")
-            lines.append(f"{arrow} <b>{edge[0]:,.{pf}f}</b> {word_}로 마감 → " + TL.pill(kd, tx))
-    # 상단 한눈 배지
-    word = "관망" if not has else side
-    vd = RL.verdict(v["dir"]); strength = ""
-    if has:
-        strength = "(강)" if "(강)" in vd else "(약)"
-        if not vd.startswith(side): strength = "(약해짐)"
-    change = np.sign(q_prev) != np.sign(q_now)
-    action = TL.pill(kind, ktxt, big=True)
-    sub = f"{close_t:%H:%M} 마감 · " + ("내 포지션 기준" if mine is not None else f"직전 목표 {desc(q_prev, nm, dq)} 기준")
-    hold = ""
-    if has and e_now and e_src != "지금 가격":
-        _pn = np.sign(q_now) * (last / e_now - 1)
-        _t0s = f", {pd.Timestamp(app_entry(q_now)[1]).tz_convert('Asia/Seoul'):%m-%d %H:%M}" if (e_src == "앱 기준 평단" and app_entry(q_now)[1]) else ""
-        hold = f"{e_src} {e_now:,.{pf}f}{_t0s} · 지금 <b style='color:{'#15803d' if _pn >= 0 else '#b91c1c'}'>{_pn:+.1%}</b> {'수익 중' if _pn >= 0 else '손실 중'}"
-        if trl and np.sign(q_now) == trl.get("dir"):
-            if TRAIL and trl.get("cut"): hold += " · 절반 익절 완료(이 방향 끝날 때까지 ½)"
-            elif trl.get("cut_px") is not None: hold += f" · 부분익절 감시 중 (최고 {trl['peak']:,.{pf}f})"
-            else: hold += f" · {trl['arm_px']:,.{pf}f} {'위' if trl['dir'] > 0 else '아래'}까지 가면 부분익절 감시 시작"
-    qline = (f"{abs(q_do):.{dq}f} {nm} · 약 {abs(q_do)*last:,.0f} USDT" if has else "포지션 없음")
-    if has and e_now and e_src != "지금 가격":
-        _pn = np.sign(q_now) * (last / e_now - 1)
-        qline += f" · 평단 {e_now:,.{pf}f} <b style='color:{'#15803d' if _pn >= 0 else '#b91c1c'}'>{_pn:+.1%}</b>"
-        if trl and np.sign(q_now) == trl.get("dir") and TRAIL and trl.get("cut"): qline += " · ½ 익절 완료"
-    # 지금 가격이면 다음 마감에 (마감 확인 뒤 실행 — research/intrabar.py: 봉 중간 즉시 실행은 손해)
-    _rw = next((r for r in T if (not np.isfinite(r["lo"]) or r["lo"] <= last) and (not np.isfinite(r["hi"]) or last < r["hi"])), None)
-    if _rw is not None:
-        _kp, _tp = TL.classify(q_do, _hb(q_do, qty(tgt_of(_rw), last, stp)), last, e_now, stp, nm)
-        preview = (f"지금 가격({last:,.{pf}f})이면 {next_t:%H:%M} 마감에도 <b>그대로</b>" if _kp in ("유지", "관망")
-                   else f"지금 가격({last:,.{pf}f})으로 {next_t:%H:%M}에 마감하면 → " + TL.pill(_kp, _tp) + "<span style='font-size:0.76rem;color:#6b7280'>마감 확인 뒤 실행</span>")
-    else:
-        preview = ""
-    if kind == "보류":                                                     # 자료 실패 중엔 다음 마감 예고도 같은 틀린 목표로 계산됨 → 숨김
-        preview = ""; lines = []
-    arw = lambda x: "▲" if x > 0 else ("▼" if x < 0 else "―")
-    _vd = RL.verdict(v["dir"]); _st = "강" if "(강)" in _vd else ("약" if "(약)" in _vd else "중립")
-    chips = chip(f"추세 {arw(v['dir']) if _st != '중립' else '―'} {_st}", v["dir"] if _st != "중립" else 0); more = ""
-    mood = ""
-    if v.get("fake_streak") is not None:
-        mx = FAKE_RUNS.get(sym, {}).get("max_run")
-        if v.get("open_ret") is not None and has:
-            mood = f"이번 방향 {'+' if v['open_ret'] >= 0 else ''}{v['open_ret']:.1%} · "
-        mood += f"가짜 전환 연속 {v['fake_streak']}번" + (f" (최장 {mx})" if mx else "")
-        if change: mood += " · 새 방향 4번 중 3번은 가짜"
-    if v.get("mtf"):
-        f_, ag_ = ML.factor(float(np.sign(v["pos"])), v["mtf"])
-        tag = {2: "크기 ½", 1: "크기 그대로", 0: "크기 1.5배"}.get(ag_, "")
-        chips += chip(f"주{arw(v['mtf']['dW'])} 일{arw(v['mtf']['dD'])} 4H{arw(v['pos'])}" + (f" · {tag}" if (tag and MTF) else ""), 0)
-        wsg = float(np.sign(v["mtf"]["dW"]))
-        if wsg != 0:
-            import topdown as TD
-            code = int(wsg > 0) * 4 + int(np.sign(v["mtf"]["dD"]) == wsg) * 2 + int(np.sign(v["dir"]) == wsg)
-            tdi = TOPDOWN.get(str(code))
-            if tdi:
-                mood = f"{TD.label(code).replace(' · ', '·')} · 4주 내 전환 {tdi['flip']:.0%}<br>" + mood
-    wv = v.get("wave")
-    _WDN = {0.25: "¼", 0.5: "½"}.get(float(WL.DN), f"{WL.DN:g}배")
-    if wv and "label" in wv:
-        _a = lambda x: "▲" if x > 0 else ("▼" if x < 0 else "―")
-        _lab = (wv["label"].replace("완성", "끝").replace(" (0-3)", "").replace(" (0-4 유효)", "").replace("·", " ")
-                .replace(" (높은 저점)", "(높은 저점)" if wv["dir"] > 0 else "(낮은 고점)"))
-        _txt = f"파동 소{_a(wv['dirs'][2.0])} 중{_a(wv['dirs'][4.0])} 대{_a(wv['dirs'][8.0])} · 중파동 {_lab}"
-        if wv.get("active"):
-            _txt += f" → {'롱' if wv['dir'] > 0 else '숏'} {WL.UP:g}배 · 반대 {_WDN} · {wv['stop']:,.0f} {'아래' if wv['dir'] > 0 else '위'}면 해제" if WAVE else " (설정에서 켜야 반영)"
-        mood += ("<br>" if mood else "") + _txt
-        _wc = chip(f"파동 {_lab}" + (f" → {'롱' if wv['dir'] > 0 else '숏'} {WL.UP:g}배" if (wv.get("active") and WAVE) else ""), wv["dir"] if wv.get("active") else 0)
-        if wv.get("active") and WAVE: chips += _wc
-        else: more += _wc
-    case = ""
-    if OCH and nm in OCH:
-        _oz = OCH[nm]["z"]
-        _exc = chip(f"거래소 30일 {'순유출' if OCH[nm]['pct30'] < 0 else '순입금'} {_oz:+.1f}σ" + (f" → {'롱' if exs > 0 else '숏'} 쪽 +{abs(k * exs):,.0f}" if (EXCH and abs(k * exs) >= 0.5) else ""), _oz if abs(_oz) >= 0.5 else 0)
-        if EXCH: chips += _exc
-        else: more += _exc
-    if BOTS.get(nm):
-        _bx = BOTS[nm]
-        _bc = chip(BLv.label(_bx, 0) +(f" → 롱 +{bsl:,.0f}" if bsl >= 0.5 else ""), 1 if _bx["active"] else 0)
-        if BOT and _bx["active"]: chips += _bc
-        else: more += _bc
-    if VAL.get(nm):
-        _vs = VAL[nm]
-        _vc = chip((f"가치 {VLv.label(_vs)}" + (f" → 롱 +{k * _vs['vl']:,.0f}" if k * _vs["vl"] >= 0.5 else "")) if VALUE
-                   else f"MVRV {_vs['mvrv']:.2f} · 실현가 {_vs['rp']:,.0f}" + (" (깊은 바닥)" if _vs["mvrv"] < 0.8 else " (실현가 아래)" if _vs["mvrv"] < 1 else ""), 1 if (VALUE and _vs["kv"] < 1) else 0)
-        if VALUE and _vs["kv"] < 1: chips += _vc
-        else: more += _vc
-    if FLW and nm in FLW:
-        import flow_live as FLv
-        _sc = FLW[nm]["score"]
-        _nd = FLW[nm].get("neg_days", 0)
-        if _nd >= 3: more += chip(f"코인베이스 프리미엄 음수 {_nd:.0f}일째 (미국 수요 약함)", -1)
-        elif FLW[nm].get("pos_days", 0) >= 3: more += chip(f"코인베이스 프리미엄 양수 {FLW[nm]['pos_days']:.0f}일째 (미국 수요 강함)", 1)
-        chips += chip(f"돈의 흐름 {FLv.label(_sc)} {_sc:+.1f}σ" + (f" → {'롱' if fl > 0 else '숏'} 쪽 +{abs(k * fl):,.0f}" if (FLOW and abs(k * fl) >= 0.5) else ""), _sc if abs(_sc) >= 0.5 else 0)
-        if has and CASES:
-            _ag = float(np.sign(q_now)) * _sc
-            _key = "흐름 강하게 같은 쪽 (≥1σ)" if _ag >= 1 else ("흐름 약하게 같은 쪽" if _ag > 0 else ("흐름 약하게 반대" if _ag > -1 else "흐름 강하게 반대 (≤−1σ)"))
-            _c = CASES.get(_key)
-            if _c:
-                _tier, _col = ("높음", "#15803d") if _ag >= 1 else (("낮음", "#b91c1c") if _ag <= -1 else ("보통", "#4b5563"))
-                case = (f"<span style='display:inline-block;border:1px solid {_col}55;color:{_col};border-radius:10px;padding:1px 8px;font-size:0.8rem;font-weight:700'>신뢰도 {_tier}</span>"
-                        f"<span style='font-size:0.78rem;color:#4b5563'> 과거 같은 경우({side} + {_key.split(' (')[0]}) 7일 뒤 이 포지션 맞음 {_c['hit']:.0%} · 평균 {_c['mean']:+.1%}</span>")
-    _fr = funding_rate(sym)
-    if _fr is not None and has:
-        _pay = np.sign(q_now) * _fr > 0; _day = abs(_fr) * 3 * abs(q_do) * last
-        _fc = chip(f"펀딩 {_fr * 100:+.4f}%/8h · {side} {'냄' if _pay else '받음'} 하루 약 {_day:.2f} USDT" + (" · 과열" if abs(_fr) >= 0.0005 else ""), (-1 if _pay else 1) if (abs(_fr) >= 0.0005 or _day >= 0.01) else 0)
-        if abs(_fr) >= 0.0005: chips += _fc
-        else: more += _fc
-    _sv = None
-    if v.get("struct"):
-        try:
-            import structure_live as STR
-            _sv = STR.view(v["struct"], int(np.sign(q_now))); more += chip("구조 · " + _sv["chip"], 0)
-        except Exception:
-            _sv = None
-    if DOM:
-        import dominance_live as DL
-        mood += "<br>" if mood else ""
-        if sym == "BTCUSDT":
-            mood += (f"USDT.D {DOM['usdt_d']:.2f}% · 7일 {DL.label(DOM['u_z7'])}({DOM['u_z7']:+.1f}σ) · 1년 범위 {DOM['u_lvl']:.0%} · BTC.D {DOM['btc_d']:.1f}% {DL.arrow(DOM['btc_d_tr'])}"
-                     if "u_z7" in DOM else f"USDT.D {DOM['usdt_d']:.2f}% {DL.arrow(DOM['usdt_d_tr'])} · BTC.D {DOM['btc_d']:.1f}% {DL.arrow(DOM['btc_d_tr'])}")
-        else:
-            mood += (f"TOTAL3 7일 {DL.label(DOM['t3_z7'])}({DOM['t3_z7']:+.1f}σ) · 30일 {DL.label(DOM['t3_z30'])}({DOM['t3_z30']:+.1f}σ) · 알트 비중 {DL.arrow(DOM['alt_tr'])}"
-                     if "t3_z7" in DOM else f"TOTAL3 {DL.arrow(DOM['t3_tr'])} · 알트 비중 {DL.arrow(DOM['alt_tr'])}")
-    _pn_now = (np.sign(q_now) * (last / e_now - 1)) if (has and e_now and e_src != "지금 가격") else None
-    SUMM.append({"nm": nm, "side": side, "has": has, "pnl": _pn_now, "kind": kind, "txt": ktxt, "next": next_t, "line": lines[0] if lines else ""})
-    if kind in ("익절", "부분익절"):
-        _tk = f"toast_{sym}_{close_t:%m%d%H}"
-        if not st.session_state.get(_tk):
-            st.session_state[_tk] = True
-            st.toast(f"{nm} {KNAME.get(kind, kind)} — {ktxt}. 규칙대로 수익을 챙길 차례입니다.")
-    with badge_cols[i_c]:
-        st.markdown(badge(nm, f"${last:,.{pf}f}", word, strength, qline, action, sub, preview, lines, chips, entry if (kind not in ("유지", "관망", "보류")) or (kind != "보류" and not has and abs(notional) > 0.5) else ""), unsafe_allow_html=True)
-        if mine is not None and abs(q_do - ref_q) > stp / 2:             # 카드대로 주문했으면 한 번 눌러 내 포지션 갱신
-            _buy = q_do - ref_q > 0
-            _fill = (px[1] if _buy else px[2]) if (px and MAKER) else last
-            if q_do == 0:
-                _np = {"dir": "없음", "q": 0.0, "e": 0.0}
-            elif ref_q != 0 and np.sign(ref_q) == np.sign(q_do) and not ref_e:      # 평단 모르는 채 같은 방향 조정 → 평단은 계속 모름
-                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": 0.0}
-            elif ref_q == 0 or np.sign(ref_q) != np.sign(q_do):
-                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": round(float(_fill), 2)}
-            elif abs(q_do) > abs(ref_q):                                  # 추가 → 가중 평균
-                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": round(float((abs(ref_q) * ref_e + (abs(q_do) - abs(ref_q)) * _fill) / abs(q_do)), 2)}
-            else:                                                         # 줄이기 → 평단 그대로
-                _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": float(ref_e)}
-            _lbl = "포지션 없음" if _np["dir"] == "없음" else f"{_np['dir']} {_np['q']:.{dq}f} @{_np['e']:,.{pf}f}"
-            if st.button(f"{nm} 카드대로 체결함 → 내 포지션 {_lbl}로 저장", key=f"fill_{sym}", help="다 체결된 뒤 누르기. 체결가는 지금 호가로 계산 — 일부만 체결됐거나 평단이 다르면 위 '내 실전 포지션'에서 고치면 됩니다"):
-                st.session_state["_pos_pending"] = {sym: _np}
-                st.rerun()
-    if mood:
-        tab_info.markdown(f'<div style="font-size:0.85rem;color:#4b5563;line-height:1.5">{mood}</div>', unsafe_allow_html=True)
-    tb = []; seg = []
-    for r in reversed(T):                                   # 위 가격대 → 아래, 같은 결과가 이어지면 한 줄로
-        tgt = _hb(q_do, qty(tgt_of(r), last, stp))
-        _px = r["lo"] if np.isfinite(r["lo"]) and r["lo"] >= v["close"] else (r["hi"] if np.isfinite(r["hi"]) else last)
-        _kd, _tx = TL.classify(q_do, tgt, _px, e_now, stp, nm); act = f"{_kd} · {_tx}"
-        if seg and seg[-1][2] == tgt and seg[-1][3] == act: seg[-1][0] = r["lo"]
-        else: seg.append([r["lo"], r["hi"], tgt, act])
-    for lo_, hi_, tgt, act in seg:
-        lo = "" if not np.isfinite(lo_) else f"{lo_:,.1f}"; hi = "" if not np.isfinite(hi_) else f"{hi_:,.1f}"
-        rng = "어느 가격이든" if not (lo or hi) else (f"{lo} 위" if not hi else (f"{hi} 아래" if not lo else f"{lo} ~ {hi}")); here = lo_ <= last < hi_
-        tb.append({"다음 4H 마감가": rng + ("  ← 지금" if here else ""), "그때 포지션": (f"{'숏' if tgt < 0 else '롱'} {abs(tgt):.{dq}f} {nm} (약 {abs(tgt)*last:,.0f} USDT)" if tgt else "없음"),
-                   "할 일": act})
-    _det = detail_box.expander(f"△ {nm} 자세히 — 가격표 · 근거 · 차트", expanded=False)
-    if more or case: _det.markdown((case + "<br>" if case else "") + more, unsafe_allow_html=True)
-    _det.caption(f"{next_t:%H:%M} 마감가에 따라")
-    if kind == "보류": _det.caption("보류 중 — 가격표는 자료가 돌아오거나 저장값을 확인한 뒤에 다시 계산됩니다")
-    else: _det.dataframe(pd.DataFrame(tb), hide_index=True, width="stretch")
-    if _sv:
-        _det.caption("구조 지도 · " + _sv["text"] + " — 방향은 앱, 구조는 '어디서 뚫리기 쉬운지'만 (크기엔 안 씀)")
-        _det.dataframe(pd.DataFrame([{**r, "가격": f"{r['가격']:,.{pf}f}"} for r in reversed(_sv["rows"])]), hide_index=True, width="stretch")
-    sr = []
-    if np.isfinite(v["res"]): sr.append(f"저항 {v['res']:,.1f}")
-    if np.isfinite(v["sup"]): sr.append(f"지지 {v['sup']:,.1f}")
-    tab_info.caption(f"{RL.verdict(v['dir'])} · 점수 {v['dir']:+.2f} (추세 {v['tsmom']:+.2f} / 호흡 {v['breath']:+.2f}) · " + " · ".join(sr)
-               + f" · {close_t:%m-%d %H:%M} 마감 기준" + (" · 지정가 (30분 안 되면 새 호가로 다시 지정가 → 그래도 안 되면 다음 마감에 따라잡기, 시장가는 쓰지 않기)" if MAKER else ""))
-    if v.get("er"):
-        e_ = v["er"]
-        tab_info.caption(f"결 · {e_['mode']} (효율비 {e_['er']:.2f}) — " + ("수익이 나는 구간" if e_["mode"] == "직진" else "본전 구간, 그대로 따르기"))
-    if v.get("regime"):
-        tab_info.caption(f"상황 · {v['regime']} — 방법은 고정, 크기만 변동성에 맞춤")
-    if v.get("f53"):
-        tab_info.caption("5파·3파 판별 · " + " │ ".join(f53_txt(f, sym) for f in v["f53"]) + " — 참고 (크기엔 안 씀)")
-    if tr_:
-        if tr_.get("active", 0) > 0:
-            ttxt = f"발생 ({pd.Timestamp(tr_['last_event']).tz_convert('Asia/Seoul'):%m-%d %H:%M} 마감) → 롱 유지 남은 {tr_['active_left']}봉"
-        elif tr_.get("armed_level"):
-            ttxt = f"대기 — {tr_['armed_level']:,.1f} 위로 {tr_['armed_left']}봉 안에 마감하면 롱" + (f" (+{k*tr_['cap']:,.0f} USDT)" if TRAP else "")
-        else:
-            ttxt = f"없음 · 감시 저점 {tr_['last_low']:,.1f}" if tr_.get("last_low") else "없음"
-        tab_info.caption(f"베어트랩 · {ttxt}" + ("" if TRAP else " (설정에서 켜야 반영)"))
-    if sv:
-        side_s = "롱" if sv["side"] > 0 else "숏"; held_s = "롱" if sv["held_side"] > 0 else ("숏" if sv["held_side"] < 0 else "없음")
-        mte = f"{sv['m_te']:+.1%}" if sv["m_te"] is not None else "-"
-        tab_info.caption(f"두 달 모양: 지금 모양은 '{side_s} 모양' (모양 {sv['cluster']}번 · 학습기간 다음 10일 평균 {sv['m_tr']:+.1%}, 확인기간 {mte}) · "
-                   f"모양 몫은 {sv['since']}부터 {held_s} 유지 중 (남은 {sv['days_left']}일, 10일 단위로만 바꿈) · 모양 몫 {k*sp0:+,.0f} + 4시간 몫 {k*wt*v['pos']:+,.0f} = 합계 {notional:+,.0f} USDT (+롱 / −숏)")
-        with tab_info.expander(f"△ {nm} 두 달 모양 보기", expanded=False):
-            fg = go.Figure()
-            fg.add_trace(go.Scatter(y=sv["shape"], mode="lines", name="지금 60일 모양", line=dict(color="#1f4fbf", width=3)))
-            fg.add_trace(go.Scatter(y=sv["centroid"], mode="lines", name=f"모양 {sv['cluster']}번 대표 모양", line=dict(color="#9a9a9a", width=2, dash="dot")))
-            fg.update_layout(height=240, margin=dict(l=5, r=5, t=10, b=5), xaxis=dict(showticklabels=False), yaxis=dict(showticklabels=False), legend=dict(orientation="h"))
-            st.plotly_chart(fg, width="stretch", key=f"shp_{sym}")
-    _det.plotly_chart(chart(df, v), width="stretch", key=f"ch_{sym}")
-
-try:
-    with open(STATE / ("certainty_flow.json" if (MTF and WAVE and FLOW) else ("certainty_wave.json" if (MTF and WAVE) else ("certainty_mtf.json" if MTF else "certainty.json"))), encoding="utf-8") as _fh:
-        _cert = json.load(_fh)
-    _tb = _cert["table"].get(f"{'maker' if MAKER else 'taker'}|{float(mult)}")
-    if _tb:
-        _y, _y3 = _tb["1년"], _tb["3년"]
-        exp_box.caption(f"배율 {mult} · 1년 뒤 수익일 확률 {_y['p']:.0%} · 중앙 {_y['med']:+.0%} · 나쁜 10% {_y['p10']:+.0%} · 한 달은 동전 던지기 → 신호를 건너뛰지 말 것")
-        with tab_info.expander(f"△ 확실성 — 지금 설정(배율 {mult}, {'지정가' if MAKER else '시장가'})으로 하면", expanded=False):
-            _rows = [{"기간": k, "수익 날 확률": f"{v['p']:.0%}", "중앙값": f"{v['med']:+.0%}", "나쁜 10%": f"{v['p10']:+.0%}", "좋은 10%": f"{v['p90']:+.0%}",
-                      "중간에 −30% 낙폭 겪을 확률": f"{v['dd30']:.0%}"} for k, v in _tb.items()]
-            st.dataframe(pd.DataFrame(_rows), hide_index=True, width="stretch")
-            _a = _cert.get(f"asym|{'메이커' if MAKER else '테이커'}", {})
-            if _a:
-                st.caption(f"{'비트겟 ' + _cert['period'] + ' (돈의 흐름 자료가 있는 기간, 좋았던 시기라 낙관적일 수 있음)' if 'period' in _cert else '5년'} BTC·ETH 실제 손익을 30일 단위로 섞어 4천 번 다시 뽑은 결과(펀딩비 반영){' · 파동 2배/¼ 반영해 12-14에 다시 계산' if 'wave' in _cert else ''}. 한 달은 동전 던지기에 가깝고 시간이 갈수록 확실해짐. "
-                           f"방향 적중률은 약 50%지만 맞을 때 더 크게 먹어서 수익이 남 (이긴 달 {_a['mon_win']:.0%}, 평균 {_a['mon_avg_w']:+.1%} / 진 달 평균 {_a['mon_avg_l']:+.1%}). "
-                           "한두 달 성적으로 방법을 바꾸지 마세요.")
+    import importlib
+    import re as _re0
+    _m0 = _re0.search(r'APP_VERSION = "([^"]+)"', open(cmr.__file__, encoding="utf-8").read())
+    if _m0 and getattr(cmr, "APP_VERSION", None) != _m0.group(1):
+        cmr = importlib.reload(cmr)
+        L = importlib.reload(L)
+        _reloaded = True
 except Exception:
     pass
 
-with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대안 23개 (12-14)", expanded=False):
-    st.markdown("""
-**지금 계산**: 코인당 포지션 = 자본 × 배율 ÷ 2 × 방향 점수(추세 7~90일 부호 평균 50% + 호흡 50%) × min(연 40% ÷ 그 코인 변동성, 3) × 흐름 정렬·파동·추적 익절 + 돈의 흐름 몫.
-- **÷2는 '돈 반반'이 아니라 '위험 반반'**: 각 코인을 자기 변동성으로 나누므로 덜 흔들리는 BTC(11년 평균 연 59%)가 ETH(80%)보다 USDT로 약 1.4배 크게 잡힘. 실제 전략 흔들림 BTC 16~21% · ETH 17~18%(배율 1), 두 전략 상관 0.43 → 0.52.
-- **지금 크기가 작은 이유**: 12-07 기준 연 변동성 BTC 112% · ETH 115% (평소의 1.5~2배) → 크기 한도 0.35 (평소 0.6~0.85). 거친 장에서 작게 가는 건 설계대로.
-
-**시험** (같은 변동성으로 맞춘 연 로그성장 차 · 앞 ~2021 / 뒤 2022~ · 2016~2026, 엔진은 배포 앱과 같음)
-
-| 바꾼 것 | 앱 대비 | 앞 / 뒤 | 판정 |
-|---|---|---|---|
-| BTC 비중 40~45% | +0.5~0.7%p | 이득이 앞에서만 | 잡음 (t 0.4~0.6) |
-| BTC 비중 55~70% | −0.8~−5.0%p | 둘 다 − | 나쁨 (ETH 샤프가 조금 높음) |
-| 전략 수익 역변동성 비중 | −0.3~+0.7%p | +3 / −3 | 잡음 |
-| 상관 보정 CF (Baltas·Kosowski) | −2.3~−3.2%p | 0 / −5~−7 | 나쁨 (상관 높은 최근에 손해) |
-| 전체 2단 변동성 맞춤 | +0.4%p | +7 / −7 | 시기에 따라 갈림 |
-| 범위 변동성 (파킨슨·가먼클라스·로저스새철, 불량 봉 정리) | +3.0~+4.0%p | 둘 다 + | **잡음** — 종가 변동성에 1.08만 곱해도 +3.4%p |
-| 변동성 더 느리게 / 빠르게 | +1.2%p | −5 / +8, +9 / −7 | 시기에 따라 정반대 |
-| 크기 상한 2배 / 4배 | 0 | 0 | 차이 없음 |
-| t값 비례 방향 점수 (위험조정 모멘텀) | −4.5~−7.9%p | 0 / −10~−18 | 나쁨 |
-| 추세 60 : 호흡 40 / 40 : 60 | +0.8 / −5.6%p | −4 / +7, − | 갈림 / 나쁨 |
-
-- **23개 전체 다중 검정(SPA)**: '하나라도 앱보다 낫다' p = 0.87 → 없음. 크기 수준만 조금 바꿔도 ±3%p가 생기는 잡음 바닥이 있어, 그보다 작은 차이는 의미 없음.
-- 11-17 조율(숫자 20종 74가지 · 조합 500개)에서도 지금 값이 꼭대기 근처였음 → **지금 설정 유지**.
-- 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
-""")
-
-with tab_info.expander("△ 흐름 정렬·파동·작은 변화 폭 재검토 — 52가지 (12-14)", expanded=False):
-    st.markdown("""
-**결론**: 파동만 바꿈 — **같은 방향 1.5배 → 2배 · 반대 ½ → ¼**. 흐름 정렬(1.5 · 1 · ½)과 작은 변화 폭(0.175)은 그대로.
-
-| 묶음 | 시험 | 결과 | 판정 |
-|---|---|---|---|
-| 흐름 정렬 | 모두 반대 쪽 1~2배 × 모두 같음 쪽 ¼~1 (20가지) | 앞(~2021) 좋은 것은 뒤(2022~)에서 나쁨 (순위 상관 −0.96), 앞·뒤 모두 나은 것 0개 | 유지 |
-| 작은 변화 폭 | 0.10~0.30 (7가지) + 변동성 비례 (5가지) | 0.225만 +3.5%p, 바로 옆 0.20·0.25는 0 근처 → 외톨이 봉우리 = 잡음 · 비례형은 더 나쁨 | 0.175 유지 |
-| 파동 | 같은 쪽 1~2배 × 반대 쪽 ¼~1 (20가지) | 강할수록 좋아지는 방향이 앞·뒤에서 같음 (순위 상관 +0.81) | **강화** |
-
-**파동 후보** (같은 위험으로 맞춘 연 로그성장 차 · 2016~2026 · 엔진은 배포 앱과 같음)
-
-| 같은 쪽 / 반대 쪽 | 같은 위험 차 | 앞 / 뒤 | 이긴 해 | t | 배율 3 연수익 · 최대 낙폭 |
-|---|---|---|---|---|---|
-| 1.5배 / ½ (전) | — | — | — | — | +127% · −32% |
-| 1.75배 / ¼ | +1.6%p | +0.8 / +2.6 | 8/11 | 1.59 | +153% · −32% |
-| **2배 / ¼ (지금)** | **+2.4%p** | +0.6 / +4.3 | 8/11 | 1.43 | **+180% · −33%** |
-| 2.5배 / ¼ | +3.1%p | | 7/11 | 1.17 | +238% · −34% |
-| 3배 / ¼ | +3.3%p | | 7/11 | 0.99 | +303% · −38% |
-
-- 2배/¼ 확인: BTC만·ETH만·비용 2배·한 봉 늦게 모두 앞·뒤 + · 해마다 '그때까지 자료로 고르기' 8년 +19%p, 6/8년 승 (대부분 2배/¼를 고름) · 같은 위험 기준 최대 낙폭 −32% → −27%, 가장 나쁜 해 −5% → −1%.
-- 2.5배 이상은 흔들림만 크게 늘고 t가 떨어짐 → 2배에서 멈춤.
-- **주의 ①** 52가지 전체 다중 검정(SPA) p = 0.56 → 통계로 확정된 개선은 아님. 채택 근거는 방향이 일정하고 코인·비용·지연·해마다 고르기에서 모두 + 라는 점.
-- **주의 ②** 같은 배율이면 노출이 약 1.2배 → 수익도 낙폭도 커짐. 비트겟 2022-08~ 기간(대략 계산) 배율 3: 연 +185% → +247%, 최대 낙폭 −33% → −38%, 샤프 1.92 → 1.93. 목표 계획·확실성 표도 새 값으로 다시 계산함 (같은 계산법으로 비교하면 배율 3·1년 중 −30% 낙폭 겪을 확률 44% → 61%).
-- 작은 변화는 두 단계로 거름: 신호 단계 0.175 (위 시험) + 주문 단계 30% 허용 폭 (12-13 시험, 아래 펼침).
-
-**검증 뒤 최대 배율 6 → 5** (낙폭 바닥 규칙 · 2,000 USDT · 월 10만원 · 2032년 말 50억 · 비트겟 2022-08~ 손익 30일 덩어리 3천 경로 · 세금 반영)
-
-| 최대 배율 | 50억 확률 | 중앙 | 나쁜 10% | 도중 낙폭 중앙 |
-|---|---|---|---|---|
-| 6 (전 파동) | 56% | 78억 | 1.4억 | −46% |
-| 4.5 | 60% | 96억 | 3.5억 | −43% |
-| **5** | **62%** | 124억 | 2.3억 | −45% |
-| 6 | 56% | 93억 | 0.2억 | −48% |
-
-- 새 파동은 같은 배율에서 노출이 약 1.2배 → 예전 6과 같은 위험은 약 5. 6은 확률이 그대로이고 나쁜 10%가 크게 나빠짐 → 검증 통과 뒤 목표를 5로 낮춤. 지금 3에서는 2032년 50억 확률 10% → 28% (월 10만원).
-- 평균 수익이 절반만 남는 세계에서는 어느 배율이든 1% 안팎 — 실전 검증판이 중요한 이유는 그대로.
-""")
-
-with tab_info.expander("△ 실전 보완 — 미체결·자본 갱신·배율 규칙 (12-14)", expanded=False):
-    st.markdown("""
-**① 지정가가 안 채워지면** (주문의 25%가 30분 안에 안 채워진다고 가정 · 연수익)
-
-| 처리 | 배율 3 | 배율 6 |
-|---|---|---|
-| 시장가로 바꿈 (+미끄러짐) | −8%p | −31%p |
-| **새 호가로 다시 지정가 → 그래도 안 되면 다음 마감에 따라잡기** | ±0 | ±0 |
-
-**② 자본 값을 얼마나 자주 고치나** (1년 수익 중앙, 배율 3) — 매 마감 +140% · 매주 +135% · 매달 +134% · 석 달마다 +126% · **안 고침 +95%** → 일주일 넘으면 맨 위에 알림.
-
-**③ 낙폭 바닥 규칙의 약점과 보완안** (2,000 USDT · 월 10만원 · 2032년 말 · 50억 확률 · 중앙 · 나쁜 10% 낙폭)
-
-| 규칙 | 과거 그대로 | 절반 | 우위 없음 |
-|---|---|---|---|
-| 바닥 최대 6 (계획) | 56% · 73억 · −49% | 1% · 0.1억 · −50% | 0% · −51% |
-| + 최소 배율 1 | 60% · 95억 · −51% | 2% · 0.3억 · −62% | 0% · **−79%** |
-| + 고점을 12달만 기억 | 63% · 112억 · −57% | 2% · 0.5억 · −80% | 0% · **−94%** |
-
-- 약점: 우위가 약하면 낙폭 −50% 근처에서 배율이 0에 가까워져 회복이 거의 안 됨(잠김).
-- 보완안은 좋은 세계에서 더 벌지만 **우위가 없을 때 −79~−94%** → 채택 안 함. 대신 실전 검증판을 통과해야만 올리는 것으로 막음 (파동 2배/¼ 뒤 목표는 최대 5 — 아래 흐름 정렬·파동 재검토 펼침).
-
-**④ 저장값 확인**: 저장이 없거나 즐겨찾기 주소의 12시간 넘은 값이면 '보류' → 비트겟과 맞추고 버튼을 눌러야 지시가 나옴 (서버가 다시 켜질 때 옛 포지션 기준 지시 방지).
-""")
-
-with tab_info.expander("△ 작은 조정은 그대로 — 30% 허용 폭 (12-13)", expanded=False):
-    st.markdown("""
-**왜**: 앱 목표는 USDT 크기로 정해지고, 수량은 지금 가격으로 바꿈. 자본이 커지면 최소 단위(0.0001 BTC · 0.01 ETH)가 포지션의 몇 %밖에 안 돼서
-가격만 조금 움직여도 '추가 0.0001' '부분손절 0.0002' 같은 할 일이 생김 → 내 포지션 기준으로는 **할 일의 72%가 10% 미만 조정**이었음.
-
-**규칙**: 같은 방향이고 목표와 차이가 지금 수량의 30% 미만이면 그대로. 방향이 바뀌거나, 0이 되거나, 추적 부분익절(½)처럼 30% 넘게 바뀌면 바로 따름.
-
-**시험** (앱 신호 그대로, 자본 2,000 · 배율 3, 코인 수량 반올림, 지정가 0.02%)
-
-| 허용 폭 | 연수익 2016~ | 2024~ | 월 체결 (BTC+ETH) | 0% 대비 이긴 해 |
-|---|---|---|---|---|
-| 0% (예전) | +92% | +91% | 218회 | — |
-| 10% | +93% | +92% | 64회 | 7/11 |
-| 20% | +94% | +91% | 59회 | 6/11 |
-| **30% (채택)** | +95% | +93% | 56회 | 9/11 |
-| 50% | +96% | +95% | 43회 | 6/11 (2017년 한 해 덕, 낙폭 −14%→−17%) |
-
-→ 수익은 같거나 조금 나음(수수료 절약), 할 일은 ¼로 줄어듦. 10~30%는 모두 비슷해서 숫자 자체보다 '작은 건 무시'가 핵심.
-""")
-
-with tab_info.expander("△ 수익을 가장 크게 바꾸는 것 — 체결·실전 우위·입금 (12-11)", expanded=False):
-    st.markdown("""
-신호를 더 맞히는 개선은 많아야 연 +3% (그것도 확인 안 됨). 아래는 그보다 수십 배 큰 손잡이.
-
-**① 체결 방식** (같은 앱 신호, 2016~2026, 고정 배율 · 연수익)
-
-| 어떻게 체결하나 | 배율 3 | 배율 6 | 6년 뒤 (배율 3, 2천 USDT) |
-|---|---|---|---|
-| 카드대로 매 마감 · 지정가(0.02%) | +131% | +347% | 4.0억 |
-| 시장가 (0.06%) | **−18%p** | **−67%p** | 2.4억 |
-| 시장가 + 미끄러짐 (0.09%) | −31%p | −111%p | 1.7억 |
-| 01·05시 마감 건너뜀 | ±0 | ±0 | 4.0억 |
-| 마감 10~30% 놓침 (다음 마감에 따라잡음) | −0~2%p | −1~7%p | 3.8~3.9억 |
-| 하루 2번 (09·21시) | −5%p | −21%p | 3.5억 |
-| 한 봉(4시간) 늦게 | −11%p | −40%p | 3.0억 |
-| 하루 1번 / 하루 늦게 | −28~32%p | −109~117%p | 1.6~1.8억 |
-
-→ **지정가(Post-only)** 와 **마감 뒤 4시간 안에 체결**이 핵심. 가끔 놓치는 건 다음 마감에 따라잡으면 거의 손해 없음.
-
-**② 실전 우위가 얼마나 남나 × 월 입금** (낙폭 바닥 최대 6 · 2,000 USDT 시작 · 환율 1,320원 · 3년에 한 번 급락·청산 반영 · 2029년부터 연 이익 250만원 초과분 22% 세금)
-
-| 실전 / 월 입금 | 2030 말 50억 | 2032 말 50억 · 중앙 | 2034 말 50억 · 중앙 |
-|---|---|---|---|
-| 그대로 · 0원 | 2% | 19% · 8억 | 48% · 45억 |
-| 그대로 · 100만원 | 10% | 47% · 43억 | 77% · 256억 |
-| 그대로 · 200만원 | 18% | 60% · 78억 | 84% · 461억 |
-| 70% · 0원 | 0% | 1% · 0.5억 | 5% · 1.1억 |
-| 70% · 100만원 | 1% | 6% · 4억 | 20% · 10억 |
-| 70% · 200만원 | 2% | 13% · 8억 | 31% · 19억 |
-| 70% · 300만원 | 4% | 18% · 12억 | 38% · 28억 |
-
-- '그대로'와 '70%'의 차이가 다른 모든 손잡이보다 큼. 이 중 **체결로 생기는 차이(수수료·늦음)는 내가 100% 통제** 가능 — 시장 우위가 약해지는 건 통제 불가.
-- 앱 설계 뒤 구간(2022~)의 샤프는 전체의 약 80% → 실제는 '70%'와 '그대로' 사이로 보는 게 현실적.
-- 세금: 2029-01-01부터 (2026-12-02 국회 통과 · 22% · 기본공제 250만원 · 손실 3년 이월). **2027~28년 두 해는 세금 없이 복리** → 이 기간의 체결 정확도가 가장 값짐. 해외 거래소 선물 적용 방식은 세무사 확인 필요.
-- 절실할수록 배율을 더 올리고 싶어지지만: 고정 8은 수익이 절반이면 −50% 낙폭 100% · 청산 11% (12-04 시뮬레이션) → 목표를 가장 빨리 망가뜨리는 길. 배율은 낙폭 바닥 규칙 그대로.
-""")
-
-with tab_info.expander("△ 샤프 말고 다른 기준 22개·과적합 검정 (12-11)", expanded=False):
-    st.markdown("""
-**방법**: 앱·후보 24개·앱 부품 빼기 4개를 **같은 변동성**(앱 배율 3과 같은 연 변동성)으로 맞춘 뒤 비교 → 노출을 늘려 생긴 이득은 빠짐.
-잡음 기준: 앱을 무작위로 흔든 가짜 40개 (크기 ±10% 잡음 20 · 후보의 바뀐 부분을 날짜만 민 것 20).
-
-**지표 22개**: 소르티노 · 칼마 · 마틴(궤양 지수) · 페인 · 오메가 · STARR · 라체프(위/아래 꼬리) · 하루 CVaR 5% · 최대 낙폭 · 최장/평균 물속 기간 · K-비(자산곡선 곧음) · 게인투페인 · 월 승률 · 최악 월 · 스털링 · 최악 1년 구간 · 추세 포착(상승 − 하락 포착) · 국면 8칸 최악·하위 25% · 같은 변동성 성장률 · 샤프
-
-**① 지표가 믿을 만한가** — 3가지로 시험
-
-| 시험 | 결과 |
-|---|---|
-| 앞(~2021) 순위가 뒤(2022~)로 이어지나 | 22개 중 14개가 **음수** (샤프 −0.37 · 성장률 −0.49 · 스털링 −0.56), 나머지는 0 근처 (라체프·월 승률·국면 고름만 +0.3) → 앞에서 좋던 변형이 뒤에선 나빠짐 |
-| 해마다 '그때까지 1등'을 골라 다음 해 쓰기 (2019~26) | 앱 그대로보다 못함: 샤프로 고르면 로그성장 −0.47 (8년 중 5년 짐, 손실 대부분 2023·2019년), 무작위로 고르면 −0.05. 22개 중 4개만 양수 (라체프 +0.44 · CVaR +0.27 · 국면 최악 +0.24 · 월 승률 +0.04) — 꼬리 지표 둘은 사실상 'MVRV 가치 구간' 후보 하나를 계속 고른 결과이고, 그 후보도 유의하지 않음 (SPA 단독 p 0.09) |
-| 과적합 확률 PBO (그 지표로 1등을 고르면 밖 성장이 중간 아래일 확률) | 0.44~0.80. 0.5 아래는 국면 고름 0.44 · 국면 최악 0.47 둘뿐 (밖 이득 +1.3~1.5%). 샤프 0.63 · 칼마 0.71 · K-비 0.80 |
-
-→ 모든 지표가 같은 문제: 후보들끼리 차이가 잡음보다 작아서 **어떤 잣대로 1등을 골라도 다음에 앱보다 낫다는 보장이 없음**. 꼬리 지표의 양수는 후보 하나에 기댄 결과, 국면 고름의 낮은 PBO는 노출 큰 국면을 피하는 성질 때문.
-
-**② 앱보다 나은 후보가 있나** (같은 변동성 연 로그성장)
-- **SPA 검정**(24개 중 하나라도 앱보다 나은가): p = **0.71** (시드·덩어리 길이 바꿔도 0.64~0.73) · Romano-Wolf 단계 검정: 모두 0.7 이상 → **없음**.
-- 가장 나은 쪽: 셋 다 +5.7% (t 1.1) · EMA1.3+약한 신호 쉬기 +3.9% (t 1.0) · 가치 구간 +3.0% (t 1.3).
-- 작게나마 고른 것: 약한 조합(EMA+쉬기 · 셋 다 약하게 · 쉬기+맞은 흐름)은 앞/뒤 모두 연 +2.4~3.4%, 비용 2배·한 봉 지연에도 유지 → **연 +3% 정도 나을 가능성은 있으나 확인 안 됨** (ETH만 보면 거의 0, t≈1).
-- 후보들은 같은 자료를 보고 만들어 후보 쪽에 유리한데도 못 이김 → '없음'은 보수적인 결론.
-- 연 +4~6% 차이를 확인하려면 자료가 30~40년 필요 → 기준의 문제가 아니라 **자료 길이의 한계**.
-
-**③ 다른 조건에서도** (가짜 대비 z): 비용 2배 · 한 봉(4시간) 늦게 체결 · BTC만 · ETH만 모두 z −0.4~1.5 → 결론 같음.
-설정 이웃: EMA 배수(1.1~1.7)·맞은 흐름(5~20일, 1~3ATR)은 완만한 고원 · 약한 신호 기준값은 0.3부터 손해(−4.5%)인 봉우리.
-
-**④ 앱 부품을 다른 기준으로 보면**
-- 파동 국면: 거의 모든 지표에서 손해 (최대 낙폭 −33% → −45%, 최악 월 z −3.3, 칼마 z −2.2) → 확실한 부품.
-- 추적 부분익절·흐름 정렬: 샤프·성장률로는 차이 없음(잡음 범위)인데 **하루 최악 손실(CVaR z −2.6/−2.0)·꼬리(라체프 −2.6)·자산곡선 곧음(K-비 −2.1/−3.0)** 에서 앱이 나음 → 샤프가 못 본 가치를 다른 기준이 확인.
-
-**결론: 앱 그대로.** 어떤 기준으로도 후보가 앱을 확실히 이기지 못함. 3개월 실전 기록이 다음 판단 근거.
-""")
-
-with tab_info.expander("△ 새 판단 기준 G — 샤프 대신 '같은 위험에서 계좌가 얼마나 크나' (12-11)", expanded=False):
-    st.markdown("""
-**샤프는 믿을 만한가**: 큰 차이는 맞게 가림 (앱 부품 빼기는 샤프·G 모두 큰 손해). 작은 차이는 못 가림.
-- 앱 샤프 2.13 자체의 오차가 큼 (10년 자료로 95% 범위 약 1.0~3.2).
-- 위·아래 흔들림에 똑같이 벌점 · 계좌 성장과 낙폭을 직접 말하지 않음 · 많이 시험하면 우연히 좋아 보이는 것이 생김 · **노출을 늘린 것과 실력이 는 것을 구분 못 함**.
-
-**성장 판정 G** (정상 블록 부트스트랩 Politis·Romano 1994, 낙폭 제약 성장 Grossman·Zhou 1993, 다중 시험 Holm 1979·Harvey·Liu 2015)
-- **G1 같은 위험 성장**: 4시간 손익을 30일 덩어리로 섞어 3년 경로 2,000개 → 90% 경로에서 최대 낙폭 ≤ 40%가 되도록 배율을 맞춤 → 연수익 중앙·하위 10%. 앱 = 배율 3.23 · 중앙 +140% · 하위 10% +72%.
-- **G2 우연 걸러내기**: 같은 배율(3.23)에서 앱보다 더 번 몫 → 변형과 앱의 포지션 차이를 날짜만 300번 밀어 만든 '가짜'와 비교 (크기·롱 쏠림·지속은 같고 시점만 깨짐) → 시험 18개 Holm 보정.
-- **G4 추세·변동성 맞춤**: 추세장/횡보장 × 고/저변동 × BTC·ETH = 8칸, 앞(~2021)/뒤(2022~).
-- **G5 해마다 고르게**: 같은 위험에서 해마다 성장 차이 · 가장 좋은 해(2017)를 빼고 G1 다시.
-- 1판의 '앱보다 나은 경로 비율'·디플레이티드 샤프는 폐기: 순수 잡음으로 만든 가짜 변형도 0.91~0.975를 받음 (변형마다 맞춘 배율이 우연히 ±2% 흔들린 탓). 1판의 '유력 후보 3개'(급변 감지·FOMC 전 롱·바닥 확인 롱)도 취소.
-
-**기준 검증 — 앱 부품을 빼면** (G1)
-
-| 뺀 부품 | 연 중앙 | 비고 |
-|---|---|---|
-| 파동 국면 | +103% | 8칸 모두 손해 |
-| 파동·흐름 정렬·추적 익절 셋 다 | +102% | |
-| 흐름 정렬 | +130% | |
-| 추적 부분익절 | +136% | |
-
-**18개 재채점 — 같은 배율에서 가짜와 구분된 것은 셋, 모두 '확인된 추세에서 크게'**
-
-| 방법 | 같은 배율 연 추가 | p (Holm) | 앞 / 뒤 |
-|---|---|---|---|
-| 스트리머 EMA가 같은 쪽이면 1.3배 | +15%p | 0.003 (0.06) | +21 / +9%p |
-| 약한 신호 쉬기 (평균 크기 유지) | +13%p | 0.003 (0.06) | +12.5 / +13%p |
-| 맞은 흐름 1.5배 (10일·2ATR 이상 수익) | +11%p | 0.003 (0.06) | +18 / +2.5%p |
-| 바닥 확인 롱 · FOMC 전 롱 · 급변 감지 · 가치 구간 등 15개 | −1~+9%p | 0.17 이상 (Holm 0.45 이상) | 우연과 구분 안 됨 |
-
-**하지만 같은 위험으로 맞추면 (G1·G5)**
-
-| 방법 | G1 (배율) | 2017 빼면 앱 대비 | 이긴 해 | 2022~ 성장 차 (로그) |
-|---|---|---|---|---|
-| 앱 | +140% (3.23) | (+114%) | — | — |
-| EMA 1.3배 | +150% (2.91) | −1%p | 7/11 | −0.03 |
-| 약한 신호 쉬기 | +150% (3.00) | +2%p | 7/11 | +0.26 |
-| 맞은 흐름 1.5배 | +148% (3.02) | −5%p | 5/11 | −0.14 |
-| 셋 다 | +158% (2.48) | −2%p | 6/11 | −0.03 |
-| 셋 다 · 약하게 (1.15·1.25배) | +157% (2.75) | +1%p | 7/11 | +0.14 |
-
-- 셋을 합치면 같은 배율에서 연 +39%p지만 대부분 **노출을 늘린 몫** → 배율 3 그대로면 큰 낙폭 5개 평균 −29.7% → −35.8%.
-- 같은 위험 이득 +17%p는 **거의 2017년 한 해** (로그 성장 +0.76, 나머지 10년 합 −0.02). 2023년 −0.23. 횡보장에서 손해 (ETH 횡보 −14~−19%p, BTC 횡보·저변동 −8%p).
-- → **채택 안 함.** 가장 고른 '약한 신호 쉬기'(2017 빼도 +2%p, 2022~ +0.26)만 3개월 뒤 새 자료로 다시 볼 후보.
-""")
-
-with tab_info.expander("△ 과거는 반복되나 — 닮은 과거 국면·FOMC (12-11)", expanded=False):
-    st.markdown("""
-**방법** (Mulliner·Harvey 외 'Regimes', 2025 · 맨 그룹 그대로): 매달 12개월 변화 ÷ 10년 이동 표준편차(±3)로 상황을 숫자로 → 지금과 가장 닮은 과거 20% (최근 36개월 제외) → 그 달들 다음에 어땠나.
-변수 기본 7(나스닥·장단기 금리차·유가·구리·단기 금리·변동성·주식채권 상관) + 확장 7(정책 불확실성=정치·물가·실업·산업생산·신용 스프레드·달러·통화량). FRED 1971~2026. 늦게 발표되는 자료는 1개월 늦춤.
-
-| 1985~2026, 매달 그 시점 자료로만 | 다음 달 나스닥 롱/숏 샤프 | 방향 적중 |
-|---|---|---|
-| 그냥 보유 | 0.50 | (오른 달 61.6%) |
-| 닮은 20% (기본 7) | 0.46 | 60.0% |
-| 가장 다른 20% (대조) | 0.47 | 61.2% |
-| 닮은 20% (확장 14) | 0.39 | 60.8% |
-| 무작위로 고른 과거 달 200번 | 중앙 0.38 · 95% 0.51 | 기본 7이 이길 확률 22% |
-
-- **닮은 과거로 시장 방향을 맞히지 못함** — 닮은 달이든 가장 다른 달이든 결과 같음. 논문의 샤프 0.82는 시장 방향이 아니라 팩터 6개 롱숏 묶음.
-- 교차 검토: 신호가 94%의 달에 '롱'이라 0.46은 사실상 보유 효과. 시점 선택 정보만 재면 예측·실제 순위 상관 −0.09~+0.03 (고르는 비율 10·20·30%, 기간 1·3·12개월 모두) → **정보가 0에 가까움**. 미래 정보·정렬 오류 없음 확인.
-- 변동성 예측: 지금 변동성만으로 설명력 0.50 → 닮은 과거 더해도 0.51.
-- 코인 앱에 붙이기 (닮은 과거가 가리키는 쪽 ×1.25): 샤프 2.13→2.16, 2022~26 1.72→**1.65** · ×1.5면 2.08 → 채택 안 함. BTC를 직접 예측: 적중 55% = 오른 달 55%.
-- **지금(2026-11)과 닮은 시기**: 유가·구리 급등, 변동성 상승, 주가 상승세 둔화 → 1987년 3~5월, 1990년 1~2월, 1996년 7~8월, 2010년 5~7월, 2011년, 2022년 1~3월.
-  그 뒤 나스닥: 1개월 중앙 +1.2% · 3개월 +4.1% · 12개월 +11.7% (오른 비율 77%) / 2011년 뒤 닮은 달 뒤 BTC: 3개월 −1% · 12개월 +27% — **예측력 검증 안 됨, 상황 이해용**.
-
-**FOMC(미국 금리 결정) 전후** (2016~2026 89번, 발표 = 한국 03~04시):
-- 발표 12시간 전~발표 봉 수익이 평소의 4~5배 (+0.13~0.18%/4시간), 발표 봉 흔들림 1.34배 — 논문의 '발표 전 상승'이 코인에도 보임. 다만 연 8번 · t≈1로 우연과 구분 어려움.
-- 규칙(발표 전 롱 +½ · 전후 절반 · 발표 뒤 숏 막기): 샤프 2.12~2.16, 2022~26 1.73~1.77 → 채택 안 함.
-""")
-
-with tab_info.expander("△ 실행 시간표·크기 곡선·시간대 (12-11)", expanded=False):
-    st.markdown("""
-**① 실제로 주문할 수 있는 마감만 실행하면** (앱 기록은 하루 6번 01·05·09·13·17·21시 KST 모두 실행 가정, 못 본 마감은 직전 포지션 유지)
-
-| 실행하는 마감 | 샤프 | 배율 3 연 | 연도별 최대낙폭 평균 | 최대낙폭 |
-|---|---|---|---|---|
-| 6번 전부 (앱 기록) | 2.13 | +126% | −21.7% | −35% |
-| **09·13·17·21 (새벽 2번 빼기)** | **2.15** | **+126%** | **−21.7%** | −43% (2022 하락장) |
-| 8시간마다 01·09·17 | 2.12 | +127% | — | −34% |
-| 09·21 / 13·21 | 2.09 / 2.11 | +122% / +121% | — | −43% / −41% |
-| 09시 하루 1번 | 1.79 | +99% | — | −42% |
-
-- **새벽 01·05시는 건너뛰어도 됨** — 샤프·해마다 낙폭 같음 (교차 검토: 6개 중 4개 시각 고르는 15가지 모두 샤프 1.99~2.17, 차이는 시각 운 범위).
-- 주의: 최악 낙폭은 −35%→−43% (2022 하락장) — 15가지 중 가장 나쁜 값(나머지 −31~−40%). 같은 최악 낙폭을 원하면 배율을 2.3~2.5로 (연 약 +92%).
-  원래 −35%도 확정치가 아니라 시각 운에 따라 ±6%p 흔들리는 값 중 하나.
-- 하루 1번만 하면 손해(09시 1.79 · 05시 1.69 · 21시 2.09 — 시각 운도 큼) → 최소 하루 2번, 가능하면 09·13·17·21 네 번.
-- 자기 전 거래소 예약 손절(밤 보호 1.5~4ATR): 1.5ATR만 2.22, 나머지 2.15 그대로, 2022~26은 1.77→1.74~1.76 → 숫자에 따라 오락가락해서 채택 안 함.
-
-**② 신호 세기 → 크기 곡선** (지금 = 정비례)
-
-| 곡선 | 샤프 (앞 ~2021 / 뒤 2022~) |
-|---|---|
-| **지금 정비례** | **2.13 (2.57 / 1.72)** |
-| 약한 신호도 크게 (√) | 1.91 (2.40 / 1.47) |
-| 강한 신호에 몰기 (1.5제곱 · 2제곱) | 2.09 · 2.03 (2.40·2.27 / 1.83·1.82) |
-| 약한 신호(방향 세기 0.2 미만) 쉬기 | 2.15 (2.53 / 1.78) · 연도 낙폭 −21.7→−24.7% |
-
-- 앞뒤가 엇갈리거나 차이가 작음 → 정비례 유지.
-
-**③ 시간대·요일**: 앱 손익이 BTC·ETH·앞·뒤 네 칸 모두 같은 쪽인 칸은 05시 봉↑·21시 봉↓·목↑·일↓뿐 (13칸 중 우연으로도 1.6칸 기대).
-일요일 절반 2.14 · 17~21시 봉 절반 2.00 (사고팔기 늘어 비용) → 채택 안 함.
-
-- **정리**: 이번 세 방향 모두 앱 핵심을 넘지 못함. 지금 단계에서 수익을 가르는 건 ① 마감 확인 뒤 카드대로 실행 (하루 4번이면 충분) ② 3개월 실전 확인 뒤 최대 배율 6 ③ 입금액.
-""")
-
-with tab_info.expander("△ 흐름 전환 — 빨리 잡으면 더 버나 (12-07)", expanded=False):
-    st.markdown("""
-**앱 손익을 흐름 전환 기준으로 쪼갬** (2016~, 배율 1, BTC·ETH 합): 10일 넘게 간 흐름 **+828%** · 10일 안에 끝난 방향(가짜 전환) **−201%** (연 약 −10%) · 전환점→앱이 따라잡기까지(평균 8.5일) −68% (같은 손실의 다른 단면).
-→ 가짜 전환 손실은 긴 흐름을 잡기 위한 '보험료'. 미리 구분할 수 있으면 좋지만, 아래 시험에서 구분되지 않았음.
-
-| 시험 (기준 = 앱 그대로 샤프 2.13) | 따라잡기 | 가짜 뒤집힘/년 | 샤프 |
-|---|---|---|---|
-| 앱 그대로 | 8.5일 | 62 | 2.13 |
-| ① 빠르게: 추세 3·7·14·30일 / 7·14·30일 | 6.2 / 7.6일 | 93 / 82 | 1.82 / 1.93 |
-| ① 빠르게: 돌파 반대면 탈출 · 급변 감지 · 일찍 갈아타기 (8종) | 5.8~9.8일 | 55~66 | 1.79~2.14 |
-| ② 작게 시작 (새 방향 1~6일 동안 키움 · 1ATR 전 ½ · 문턱) | 8.7~17.6일 | 11~57 | 2.02~2.11 |
-| ③ 맞은 흐름(10~20일·2~3ATR)에 1.3~2배 | 8.5일 | 62 | 2.14~2.18 |
-| ④ 완충 0.25 + 새 방향 1ATR 전 ½ | 12.1일 | 45 | 2.18 |
-
-- **빠르게 할수록 나빠짐**: 따라잡기가 2~3일 빨라지는 이득보다 가짜 전환에 더 속는 손해가 큼. 지금 앱 속도가 균형점 근처.
-- ④는 낙폭이 줄어 보였지만 교차 검토: **평균 노출이 13% 작아진 효과** — 같은 변동성으로 맞추면 연도별 낙폭·성장률 같음, 2022~26은 약간 손해, 30일 덩어리 섞기 500번에서 앞선 비율 58% (구분 안 됨).
-- 50억 시뮬레이션: 전체 자료로는 노출을 맞춰도 20→27%였지만 **2022년 이후 자료만 쓰면 7→8% (중앙 1.78→1.67억)** — 2022년 한 구간 덕. 채택 안 함.
-- **결론**: 흐름 전환은 지금 앱(평균 8.5일 뒤 따라잡기 + 추적 부분익절 + 파동 국면)으로 둠. 더 벌려면 방법보다 배율(낙폭 바닥 규칙)·입금액·실전에서 우위 유지가 결정적.
-""")
-
-with tab_info.expander("△ 바닥 예측 — 큰 롱 자리를 미리 잡을 수 있나 (12-07)", expanded=False):
-    st.markdown("""
-**큰 롱** = 그날 종가에 사서 90일 안에 −10%보다 +30%에 먼저 닿는 날. 일봉 BTC 2011~ · ETH 2016~. 개발 ~2021, **2022~26은 마지막에 한 번만 확인**.
-매매 성적 = 직전 20일 최저 × 0.98 손절, +15% 가면 본전 손절, 최대 90일 (R = 손절폭 대비 수익 배수).
-
-| 신호 | 큰 롱 적중 (개발 / 2022~26) | 평균 R (개발) | 바닥 뒤 |
-|---|---|---|---|
-| 폭락장(1년 고점 −40%) 아무 날 | 36% / 29% | +2.1 | |
-| 같은 국면(MVRV<1·200일선 아래) 아무 날 | BTC 50%·ETH 35% / 38%·36% | +2.8·+1.6 | |
-| 깊은 바닥 진입 · 투매일 · RSI 과매도 (미리 찍기) | **0~25%** | | 0~4일 전 |
-| 스트리머 EMA 7/25 골든크로스 | 37~42% | | 10~15일 |
-| 앱이 롱으로 돌아선 날 | 38% / 25~33% | +0.7~0.9 | 8일 |
-| **V1: 높은 저점 + 25일선 회복 (MVRV<1·200일선 아래)** | **57% / BTC 50%·ETH 43%** | **+5.0~5.9** | 12~30일 |
-
-- **바닥을 미리 찍는 건 안 됨 (가장 단단한 결론)**: 미리 찍는 신호 약 12/52 = 23% vs 36% (p≈0.03), 진입 뒤 30일 추가 하락 중앙 −15~−23% → 손절에 먼저 걸림 (레버리지면 더 치명적).
-- **교차 검토(순열 1000번)로 깎인 것**: V1이 '같은 국면 아무 날'보다 낫다는 근거는 없음 — 남겨둔 구간 5/11 vs 36% (p≈0.34), 코인별 p≈0.5. 평균 R도 극단값 하나(ETH 2016-12 +31.6R)가 좌우.
-  신호 약 45가지를 시험한 것을 감안하면 개발 구간 57%/57%는 우연으로도 나올 수 있는 수준. '높은 저점' 조건의 추가 가치도 확인 안 됨.
-- **정직한 결론**: 정보는 '언제'가 아니라 **'국면'(MVRV<1·200일선 아래)**에 있음. 이 국면의 아무 날도 90일 안 큰 롱 36~50%. 그 안에서 정확한 날을 고르는 방법은 검증되지 않음.
-  확인형(25일선 회복)은 '미리 찍기'의 손절 함정을 피하는 정도 — 바닥보다 12~30일 늦음. 앱도 바닥 뒤 평균 8일쯤 롱으로 돌아섬.
-- **앱에 덧대기** (설정 '바닥 확인 롱', 기본 꺼짐): 샤프 2.13→2.20, 배율 3 연 +126→+143% — 설계를 전체 기간을 보며 골라 2022~26(1.71→1.74)도 깨끗한 확인이 아님. 엄격 기준 미달.
-- 지금처럼 V1이 뜨려면 '높은 저점' 때문에 가장 빨라도 12-25, 그리고 반등이 필요 (BTC는 25일선 위·실현가 아래라는 좁은 가격대).
-""")
-
-with tab_info.expander("△ 상황별 방법 고르기 — 차트 파악 뒤 골라 쓰면 더 버나 (12-07)", expanded=False):
-    st.markdown("""
-**방법 10개** (앱 기본 · 스트리머 EMA ½/끔/1.3배/단독 · 가치 보정 · 깊은 바닥 숏 끔 · 실현가 아래 숏 ½ · 과열 롱 ½ · MVRV 단독)
-× **상황** (일봉 EMA 추세 · 변동성 · MVRV · 1년 고점 대비 낙폭과 그 조합). 2018-07~2026-12, 전환 수수료 포함, 기준 = 앱 그대로 샤프 1.92.
-
-| 상황 나누기 | 지나고 보니 최고 (실전 불가) | 그때까지 자료로 고르기 (실전) | 앞 5년 1등이 뒤 5년에도 좋음 |
-|---|---|---|---|
-| 추세 (상승·하락·혼조) | 2.01 | **2.01** | 5/6 |
-| 추세 × 변동성 | 2.19 | 1.96~2.06 (설정 따라 통과·기각) | 7/12 |
-| 추세 × MVRV | 2.10 | 1.81 | 7/11 |
-| 추세 × 변동성 × MVRV | **2.29** | **1.91** | 7/13 (동전 던지기) |
-| 최근 90일 잘한 방법 따라가기 | | 1.60 (최악) | |
-| 방법 10개 평균 섞기 | | 1.97 (낙폭 −12→−9%, 수익 31→24%) | |
-
-- **잘게 나눌수록 '지나고 보니'는 좋아지고 실전은 나빠짐** — 칸마다 표본이 적어 우연히 좋았던 방법을 고르게 됨.
-- **이어지는 것은 하나**: 뚜렷한 상승추세(일봉 EMA 묶음 ≥ 3)에서 앱과 같은 방향이면 크기 키우기 (두 코인·앞뒤 모두). 그래도 전체 +0.09 → 엄격 기준 미달, 관찰.
-- 앱은 이미 엄격 기준을 통과한 '상황별 조절'만 씀: 흐름 정렬(주·일·4H), 파동 국면 2배/¼ (12-14 강화, 전엔 1.5배/½), 추적 부분익절, 돈의 흐름.
-- 사람이 하기 쉬운 '최근에 잘 맞던 방법으로 갈아타기'가 가장 손해 (1.92 → 1.60, 최근 1년 −0.10).
-""")
-
-with tab_info.expander("△ 가치 구간 — '실현가·CVDD 아래 = 바닥' 검증과 방향 정확도 (12-07)", expanded=False):
-    st.markdown("""
-**질문**: 실현가(모든 코인의 평균 매입가)·CVDD(장기 보유자 기준 바닥선) 아래면 사도 되나? 레버리지면 죽나? 앱 방향을 더 맞힐 수 있나?
-MVRV = 가격 ÷ 실현가 (코인메트릭스 실측, BTC 2011~ · ETH 2016~). CVDD는 지금 실현가의 약 0.98배라 'MVRV 0.8 아래'가 과거 CVDD 바닥 깊이에 가까움.
-
-| 그날 샀다면 | 사건 | 그 뒤 더 빠짐 (중앙 · 최악) | 90일 뒤 플러스 | 1년 뒤 플러스 (중앙) |
-|---|---|---|---|---|
-| 실현가 처음 깬 날 | 14 | −33% · −80% | 36% | 50% (+4%) |
-| MVRV 0.8 처음 아래 | 8 | −19% · −72% | 75% | 88% (+88%) |
-
-- **스트리머 말이 맞음**: 장기로는 사는 구간이지만 산 뒤에도 평균 20~30% 더 빠짐 → 레버리지 롱은 청산 위험 (버틴 레버리지 중앙 2~5배, 최악 1.3배). 단 깊은 바닥 사건은 8개뿐 (1년 뒤 플러스 7/8, 신뢰구간 약 53~98%).
-- **앱 방향 적중률**: 다음 4시간 50.5% · 1주 53% · 1달 53~55%. 앱은 '자주 맞히기'가 아니라 '맞을 때 크게'로 법 → 적중률만 올리는 필터는 손해.
-  스트리머 차트 세팅(EMA 7·25·50·200, VWMA 100) 반대면 쉬기: 적중률 52.7→54.0% ↑ · 샤프 2.13→1.94 ↓ (기각). 일봉 EMA200 필터 1.92, VWMA100 1.87 (기각).
-- **구간별 앱 숏**: 깊은 바닥(<0.8) BTC −1.0%/년 · ETH +0.3%/년. 실현가 바로 아래(0.8~1)는 +1.7 · +4.2%/년 → 폭락이 이어지는 구간이라 '실현가 아래면 숏 끔'은 손해 (샤프 2.09).
-- **보정 시험 (설정, 기본 꺼짐)**: MVRV 0.95→0.65 사이에서 숏을 1→0, 그만큼 작은 롱(앱 보통 크기 ¼). 샤프 2.13→2.19, 모든 조각 나빠지지 않음 · 배율 3 연 +126→+125%, 낙폭 −35→−34%.
-- **교차 검토로 깎인 것**: 개선 대부분이 구간에 떨어진 뒤 1~3일 반등에서 나옴. 반영이 하루 늦으면 +0.04, 0.8 계단형은 +0.106→+0.015로 무너짐. 가장 좋은 날 10일을 빼면 거의 0.
-  가격 ÷ 아주 느린 평균으로도 같은 효과 → 온체인만의 정보는 입증 안 됨. **방향을 더 맞히는 게 아니라 흔들림만 조금 줄임** → 엄격 기준 미달, 표시만.
-- **손해 보는 경우**: ETH 2018~19 같은 긴 하락장 (배율 3 기준 2018 −17%p · 2019 −37%p). 이득은 2020·2022·2025·2026 같은 V자 바닥.
-- **결론**: 바닥 구간은 '현물로 천천히 모으는 자리'(레버리지 없이)로는 근거가 있지만, 4시간 선물 방향을 더 맞히는 재료는 아님. 선물은 앱 신호 + 낙폭 바닥 배율 그대로.
-""")
-
-with tab_info.expander("△ 최적 배율 — 낙폭 바닥 규칙 (12-04)", expanded=False):
-    st.markdown("""
-**조건**: 80 USDT 시작 · 매달 10만원 · 2032년 말 50억. 앱 11년 4시간 손익(코인베이스 BTC·ETH)을 30일 덩어리로 섞어 3,000번, 3년에 한 번 한 봉 급락(BTC −25%·ETH −30%) 넣고 청산까지 반영.
-낙폭은 입금을 뺀 '좌당 가치'로 잼 (교차 검토 반영). **그대로** = 검증 성적이 실전에서도 그대로 · **절반** = 수익이 절반만.
-
-| 규칙 | 50억 확률 (그대로) | 2032 중앙 | 중간 낙폭 그대로 → 절반 | −50% 넘는 경우 (절반) | 청산 |
-|---|---|---|---|---|---|
-| 고정 3 | 0% | 2.0억 | −34% → −50% | 49% | 0% |
-| 고정 4 | 6% | 6.3억 | −43% → −61% | 86% | 1% |
-| **낙폭 바닥 최대 6 · 한계 50%** | **20%** | **8.2억** | **−46% → −49%** | **5%** | 3% |
-| 고정 6 + 브레이크 (−35%면 3) | 31% | 16.3억 | −49% → −61% | 94% | 3% |
-| 고정 5 | 29% | 18.4억 | −51% → −71% | 98% | 3% |
-| 고정 8 | 76% | 249억 | −72% → −90% | 100% | 11% |
-
-- **결정**: 청산 3% 이하 + 수익이 절반이어도 중간 낙폭 60% 안 → 이 둘을 지키는 것 중 50억 확률이 가장 높은 '낙폭 바닥 최대 6 · 한계 50%'.
-- 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반 → 고점 6 · −10% 5.3 · −20% 4.5 · −30% 3.4 · −40% 2.0 · −50% 0.
-- 수익이 절반이면 어떤 규칙도 50억 0~6% — 목표는 '실전에서 우위가 남느냐'와 입금액에 달림. 매달 30만·50만이면 (브레이크 규칙 기준) 17% → 34% → 46%.
-- 롱·숏 따로 배율: 2016~21에서 정한 비율을 2022~26에 그대로 쓰면 같은 위험에서 손해 → 같은 배율.
-- 명목 상한(두 코인 합 자본 5배)은 확률을 조금만 깎음(20%→18%). 배율 2 넘으면 거래소 교차 증거금·레버리지 10배.
-- 순서: 최대 3으로 2~3달 실전 확인 → 실제 손익이 앱 기록의 70% 이상이면 최대 6.
-""")
-with tab_info.expander("△ 두 갈래 — 설명 모델(가격이 왜 여기인가) vs 수익 모델(돈 버는 변수) (12-01)", expanded=False):
-    st.markdown("""
-**① 설명 모델 — 매매 신호 아님, 상황 이해·시나리오용** (코인베이스 BTC·ETH, 12-01 기준)
-
-| 무엇 | BTC | ETH |
-|---|---|---|
-| 장기 적정가 (세계 중앙은행 자산 × 희소성 / 활성 주소, 월 R² 0.90 · 0.77) | **98,200** · 지금 59,500 → **−39%** (과거 하위 16%) | **1,395** · 지금 1,663 → **+19%** |
-| 최근 1년 하락 분해 (로그) | −0.42 = 유동성 −0.08 · 희소성 +0.05 · **설명 안 됨 −0.39** | −0.59 = 유동성 −0.19 · 활성주소 +0.17 · **설명 안 됨 −0.57** |
-| 하루 움직임 설명력 (표본 밖 R², ETF 전→후) | 0.29 → **0.35** | 0.27 → 0.34 |
-| 고점 이후 분해 (로그) | 124,720(10-06) → 59,539: −0.74 = 나스닥 −0.07 · 테이커 +0.04 · 기타 ±0.03 · **설명 안 됨 −0.69** | 4,831(8-22) → 1,663: −1.07 = 나스닥 −0.10 · 테이커 −0.12 · **설명 안 됨 −0.85** |
-| 하루 충격 민감도 (최근 1년) | 나스닥 −3% → −1.5% · VIX +5 → −0.8% · 테이커 매도 쏠림 −2σ → −1.6% · 코인베이스 프리미엄 −2σ → −1.1% | −2.3% · −1.4% · −2.2% · −1.2% |
-- 하루 움직임의 1/3은 같은 날 요인으로 설명됨(가장 큰 것: 테이커 순매수 놀람 β +0.40, ETF 뒤 생긴 코인베이스 프리미엄 +0.25, 나스닥 +0.14). 하지만 이번 하락은 거시·유동성으로 거의 설명 안 됨 → 코인 안쪽(레버리지 정리·심리)의 느린 흐름 = 추세가 잡는 부분.
-
-**② 수익 모델 — 다음 움직임을 맞히고 수수료를 넘는 것만**
-| 변수 | 다음 7일 (앱 통제) | 세 구간 판정 | 쓰임 |
-|---|---|---|---|
-| 추세 7~90일 + 호흡 | IC +0.09 · 30일 +0.19 | 기준 | 방향·크기 |
-| 미국 현물 수요 (코인베이스·테더 프리미엄) | +0.05 (ETF 후 +0.08) | 채택 | 돈의 흐름 주머니 |
-| 카일 λ 높을 때 크기 ½ | 위험 | 비트겟 p 0.005 · 바이낸스 p 0.06 | 지켜볼 후보 |
-| 설명 모델에서 온 것: 적정가 괴리 · 설명 안 된 7일(되돌림) · 설명된 7일 | −0.10 · −0.04 · −0.06 | 구간마다 뒤집힘 → 기각 | — |
-
-**③ 다리 시험**: '설명 안 된 움직임은 되돌아가고 설명된 움직임은 이어진다'를 시험 → 둘 다 약하게 되돌아갈 뿐 차이 없음(−0.04 vs −0.06), 바이낸스에서만 통과·비트겟 2.27→2.17 → 기각. 설명 모델과 수익 모델은 따로 써야 함.
-**쓰는 법**: 진입·익절·손절 = 수익 모델(카드). 설명 모델 = '왜 빠졌나·얼마나 싸 보이나·나스닥이 크게 빠지면 얼마쯤 흔들리나' 같은 맥락과 위험 크기 짐작용.
-""")
-with tab_info.expander("△ 경제 이론 → 가격을 설명하는 변수 vs 돈 버는 변수 (12-01)", expanded=False):
-    st.markdown("""
-코인베이스 BTC·ETH 하루 단위 2015-08~2026-11. **설명력** = 같은 기간 가격 변화와의 순위 상관(또는 수준 R²) · **예측** = 다음 7일 수익과의 순위 상관, 앱 포지션·지난 7일 수익을 뺀 몫(수요일 표본) · **돈** = 앱에 더해 세 구간(코인베이스 2015~22 · 바이낸스 2018~22 · 비트겟 2022-08~) 엄격 판정.
-
-| 이론 | 변수 | 설명력 | 예측 (ETF 전→후) | 돈 |
-|---|---|---|---|---|
-| 자기강화 순환·민스키 | **추세 7~90일** | — | **IC +0.09 · 30일 +0.19** | **앱 핵심** |
-| 정보비대칭·카일 | **미국 현물 수요 (코인베이스·테더 프리미엄)** | +0.07 | **+0.05 (+0.04→+0.08)** | **돈의 흐름 (채택)** |
-| 시장미시구조 | 테이커 순매수 | **같은 날 +0.49** | +0.03 (−0.02→+0.13) | 주머니 기각 |
-| 기관 수요 | ETF 순유입 | **같은 날 +0.41** (전날 수익→유입 +0.38) | 다음 날 +0.05 · 7일 −0.02 | 가격을 따라감 |
-| 화폐수량설·화폐수요(쉴링-울리히) | M2 · 세계 중앙은행 자산 · 희소성 닻 | **수준 R² 0.84 · 0.65 · 닻 0.89** | 닻 괴리 −0.10 (싸면 오름, −0.11→−0.10) | 2.30→2.22 · 1.85→1.75 · 2.27→2.33 기각 |
-| 네트워크 경제학(메칼프) | 활성 주소 · 해시레이트 | 20일 +0.27 · 수준 R² 0.92(해시) | +0.03 | — |
-| 경기순환·국제금융 | 나스닥 · 달러 · 실질금리 · 하이일드 | +0.24 · −0.13 · −0.05 · 20일 −0.42 | −0.08(−0.11→−0.01) · +0.06 · −0.08 · −0.14(2023~) | 모두 기각 |
-| 유동성 선호 | 연준 순유동성 20일 | +0.12 | +0.07 (+0.11→**−0.06** 뒤집힘) | 기각 |
-| 보유비용·무기한 선물(AHJ) | 펀딩 · 베이시스 | +0.01 · +0.03 | 0.00 | 캐리만 연 +1.4% |
-| 유동성 나선(브루너마이어-페데르센) | 비유동성 × 방향 | — | +0.02 (−0.02→+0.09) | 기각 |
-| 카일 λ (가격 충격) | λ z>1이면 크기 ½ | — | 다음 앱 손익 −0.07 | 비트겟 **+0.14** (같은 날짜 이동 가짜 200번 중 1번만 넘음, p 0.005) · 바이낸스 +0.09 (p 0.06) · 변수 40개 중 골라낸 것 → **지켜볼 후보** (실시간 테이커 자료 없음) |
-| 호크스 자기흥분 · 임계현상(LPPLS) · 복잡계 연쇄(흡수비) · 마르코프 | 내생 비율 · 거품 신뢰도 · 흡수비 변화 · 국면 기대수익 | — | +0.03 · −0.03 · +0.03 · +0.02 | 기각 |
-| 극단값 이론 | 하락 꼬리 배수 (2년 창) | — | +0.12 (큰 하락 뒤 회복 3번이 대부분) | 2.30→2.30 · 1.85→1.77 · 2.27→2.18 기각 |
-| 전망이론 · 칼만 · 온체인 | 처분 효과 · 칼만 추세 · 거래소 순입금 | — | 없음 · +0.16 샤프 · −0.08 | 기각 · 기각 · 선택 주머니 |
-
-**왜 갈리나**: 설명 변수는 가격과 **같이** 움직이거나(테이커 +0.49 · ETF +0.41 · 나스닥 +0.24) 긴 수준을 맞춤(M2 R² 0.84). 이미 가격에 들어간 정보라 쉴링-울리히 결론대로 다음은 거의 마팅게일.
-돈 버는 변수는 **천천히 퍼지는 정보**뿐: 레버리지·심리가 스스로 키우는 추세(자기강화·민스키), 정보 가진 미국 현물 매수가 가격보다 먼저 드러나는 프리미엄(카일). 느린 닻(화폐수요·극단값)은 IC는 커도 독립된 사이클이 3~4번뿐이라 세 구간을 못 넘음.
-위험 변수(유동성·호크스·카일 λ)는 방향이 아니라 '얼마나 흔들릴지'를 맞힘.
-자료가 늦게 시작한 변수(하이일드 2023-11~, 펀딩·베이시스 2020~, 화폐수요 닻 2019-07~)도 모두 갖춰진 비트겟 2022-08~ 구간에서 하나도 기본(2.27)을 0.10 넘게 못 올림. 교차 검토: 앞날 정보 누출 없음.
-""")
-with tab_info.expander("△ 마감 확인 vs 접속 즉시 실행 (11-26)", expanded=False):
-    st.markdown("""
-코인베이스 BTC·ETH 1시간 봉 11년, 앱 핵심(추세+호흡·변동성 상한·완충)+추적 부분익절을 '봉 중간에 지금 가격으로 마감했다면'으로 정확히 재계산 (마감 실행 0.03%, 봉 중간 0.06%).
-
-| 실행 방식 | 연 수익 (배율 1) | 샤프 | ETF 후 샤프 | 최대 낙폭 |
-|---|---|---|---|---|
-| **4H 마감 확인 뒤 (지금)** | **+31%** | **1.94** | **1.68** | −16% |
-| 매시간 지금 가격으로 즉시 | +27% | 1.77 | 1.28 | −12% |
-| 4H마다 한 번 접속해 즉시 | +29% | 1.84 | 1.30 | −15% |
-| 줄이기·손절만 즉시 | +26% | 1.81 | 1.42 | −12% |
-| 부분익절만 즉시 | +28% | 1.90 | 1.63 | −16% |
-- 수수료를 같게 해도 즉시 실행은 수익 −1.4%p, ETF 후 샤프 1.68→1.54. 봉 중간 돌파의 상당수가 마감 전에 되돌아와서 사고팔기만 늘어남(거래 535→1,003번/년).
-- 그래서 카드의 '지금 가격이면 …마감에'는 미리보기만, 실행은 마감 확인 뒤.
-""")
-with tab_info.expander("△ 구조 지도 — 엘리어트·지지저항·추세선·피보를 '가짜 레벨'과 겨루기 (11-26)", expanded=False):
-    st.markdown("""
-**재는 법**: 레벨 22종이 알려진 뒤 가격이 1.5ATR 떨어져 있다가 닿으면 → 1.5ATR 먼저 되튀면 '버팀', 반대로 1.5ATR 먼저 가면 '뚫림'.
-**가짜 레벨**(같은 레벨을 ±1.5~4ATR 옮김)과 비교하되, 직전 4H 파동 안의 **같은 위치**에 있는 가짜끼리 맞춰 비교 (교차 검토 반영 — 위치를 안 맞추면 효과가 약 2배 부풀려짐).
-코인베이스 BTC·ETH 1시간 11년(닿음 2.3만 번) · 알트 12개 4시간 5년(6만 번) · 가짜 시장 40개(하루 순서 섞기 20 · 하루 부호 뒤집기 20).
-
-**① 위치가 거의 다 정함** (직전 확정 4H 파동 A→B, 레벨 종류와 상관없이)
-| 닿은 자리 | 버팀 (BTC·ETH) | 알트 | 뜻 |
-|---|---|---|---|
-| 30~70% 되돌림 (받침 구역) | 53% | 54~55% | 가짜 시장 51~52% → 살짝 버팀 (+2%p) |
-| 90% 넘게 되돌림 · 시작점 A | **42% = 58% 뚫림** (앱 반대 방향 레벨 60%, ETF 후 55%) | 53% 뚫림 | 엘리어트 무효화선 근처는 아무 가격이나 잘 뚫림 |
-| 되돌림 뒤 끝 B 재시험 | 46% | 47% | 신고점·신저점 쪽 |
-- 시작점 − 받침 구역 버팀 차이: 실제 −11.8%p (BTC −10.0 · ETH −13.6) vs 가짜 시장 40개 −5.4 ~ +5.7%p → 우연 아님. 다만 '깊게 되돌리면 그 방향 계속'이라는 짧은 모멘텀과 같은 것.
-
-**② 같은 위치에서 레벨 종류가 더하는 몫** (진짜 − 같은 위치 가짜, 90% 구간)
-| 레벨 | BTC·ETH | 알트 12개 | 판정 |
-|---|---|---|---|
-| 전주 고가·저가 | −3.7%p (−5.4 ~ −1.6) | −1.5%p | 더 뚫림 (확실) |
-| 4H 꼭짓점 ×3 · ×6 | −1.7 · −2.3%p | −0.9 · −1.9%p | 조금 더 뚫림 |
-| 같은 고점·저점 두 번 | −2.9%p (−6.5 ~ +0.4) | −3.9%p | 더 뚫리는 쪽 (BTC·ETH는 확실하지 않음) |
-| 짧은 추세선 · 전월 고저 · 라운드 | −2~−4%p | −1~−3%p | 조금 더 뚫림 |
-| 피보 0.618 | +0.7%p (−1.3 ~ +2.4) | −1.9%p | **특별하지 않음** (그냥 쟀을 땐 +6.3%p였지만 위치 효과) |
-| AVWAP · 50/200일선 · 매물대 · 피보 확장 · 큰 추세선 | ±3%p 안, 코인·괄호마다 부호 바뀜 | | 무작위와 같음 |
-
-**③ 앱에 더하면** (코인베이스 2015~22 · 바이낸스 2018~22 · 비트겟 2022-08~ 엄격 판정)
-| 시도 | 결과 | 판정 |
-|---|---|---|
-| 시작점 이탈 쪽 주머니 ×¼ | 2.30→2.44 · 1.85→2.09 · **2.27→2.13** (앱 추세 통제 뒤 IC 0) | 기각 |
-| 안쪽 되돌림 쪽 · 둘 다 · 전주 고저 돌파 (×¼·×½) | 비트겟 2.27→1.45~2.06 | 기각 |
-| 받침 구역 지정가(0.5·0.618·0.7, 24시간) vs 마감가 | 신호당 −0.13~−0.17% (90% 구간 0 아래, 수수료 빼고도). 체결된 때의 시장가 성적 −0.2~−3.1% vs 안 체결 +2.1~+2.6% (역선택). ETF 후만 +0.1% | 기각 |
-| 시작점 손절 (7일 보유) | +0.10% (90% −0.10~+0.30%), ETF 후 −0.23% | 불확실 |
-
-**쓰는 법**: 방향은 앱. 카드 칩 '구조'와 전환 가격표 펼침의 구조 지도·차트(주황 점선 = 방아쇠, 초록 띠 = 받침 구역)로 어디서 뚫리기 쉬운지만 봄.
-시작점·전주 고저처럼 뚫리기 쉬운 곳에서 '지지받겠지' 반대 매매는 불리. 앱 쪽 방아쇠가 뚫리면 앱 방향이 맞아 가는 자리, 앱 반대 쪽 방아쇠가 뚫리면 앱 전환이 가까운 자리. 앱 진입은 그대로 마감가.
-""")
-with tab_info.expander("△ 없는 자료 만들기 2차 — 호가 깊이·청산 지도·대중 관심 (11-25)", expanded=False):
-    st.markdown("""
-| 직접 만든 자료 | 검증 결과 | 판정 |
-|---|---|---|
-| **과거 호가 깊이** (바이낸스 선물 30초 기록 2023-01~, ±1·2·5% 매수벽·매도벽) | 벽 크기 자체는 효과 없음. '1주 동안 ±5% 매수벽이 매도벽보다 빨리 늘면 다음 1주 오름'이 ETF 후 부분 상관 +0.09(p 0.00), 앱에 ¼ 얹으면 ETF 후 샤프 2.05→2.29 | **관찰 후보**: 2023년엔 반대(−0.12~−1.03), 하루만 늦게 알아도(공개 파일 지연) ETF 후 +0.10·2023~ −0.07, 2026년 BTC 효과 0, 54개 시험 중 하나 → 안 넣음 |
-| **청산 지도 계산** (미결제 증가 → 레버리지 10~100배 청산가 쌓기, 가격 지나가면 삭제) | '가격은 청산 물량 많은 쪽으로 끌려간다' 반대: 1일 −0.03(p 0.02), 1주·3주 0 | 효과 없음 |
-| **대중 관심** (위키백과 비트코인·이더리움 조회수 2015~, 한국어·'암호화폐' 포함) | 1년 평균 대비 관심 높으면 3주 뒤 +0.10 — 그러나 2020~23만 +0.27, 2016~19 −0.31, 앱에 얹으면 −0.11~−0.43 | 시대마다 뒤집힘 → 안 씀 |
-
-- 1차(옵션 공포 지도·펀딩 수익)와 합쳐 직접 만든 자료 6종 모두 앱의 돈의 흐름 점수를 넘지 못함. 호가 깊이는 실시간 기록을 직접 쌓아 앞으로 다시 검증할 가치가 있는 유일한 후보.
-""")
-with tab_info.expander("△ 없는 자료 만들기 — 옵션 공포 지도 복원·펀딩 수익 (11-25)", expanded=False):
-    st.markdown("""
-**① 옵션 공포 지도 (유료 자료를 직접 복원)**: 데리빗 옵션 체결 기록(2019-04~2026-11, 날마다 08~12시 UTC 표본, BTC 하루 평균 1,800건)에서
-ATM 내재변동성 · 풋 스큐(하락 보험료) · 스큐 변화 · 기간 구조 · 풋/콜 거래 비 · 풋·콜 매수 비중 · 변동성 프리미엄 8가지를 날마다 계산.
-- 다음 1주·3주 수익과 순위상관 −0.04 ~ +0.06, 과거 수익·앱 흐름 점수를 빼면 −0.03 ~ +0.05, 시간 어긋낸 우주 p 0.05~0.98 → **예측력 없음**.
-- 하락 보험료가 비쌀 때(공포) 반등한다는 통념도, 비쌀 때 더 빠진다는 반대도 확인되지 않음.
-
-**② 방향과 무관한 두 번째 수익 (현물 매수 + 무기한 매도로 펀딩비 받기)**: 실제 펀딩 기록 2020~2026.
-- 자기 자본 대비 연 2020~21 +12~25% → ETF 후 +4.8% → 2025 +3.4% → 2026 +1.4% (BTC 펀딩 연 15% → 3%로 줄어듦).
-- 앱과 상관 0. 놀리는 증거금 절반에 얹으면 2020~ 연 +46.9% → +52.9%, 낙폭 16.2% → 15.5% — 그러나 **요즘은 연 +1.5%p 안팎**이고 거래소 하나에 모든 돈이 묶이는 위험(FTX형)이 큼 → 앱에 넣지 않음.
-""")
-with tab_info.expander("△ 새 방향 네 가지 — 선후 관계·충격·청산·분산·머신러닝 (11-24)", expanded=False):
-    st.markdown("""
-| 시험 | 결과 | 판정 |
-|---|---|---|
-| **BTC→ETH 선후 관계** (1시간 봉) | ETF 전 BTC 4시간 움직임 뒤 ETH 반대로 −0.04 → ETF 후 따라가기 +0.03 | 시대마다 부호가 뒤집힘 → 안 씀 |
-| **충격 되돌림** (1시간 3~6σ 급변 뒤) | ETF 전 4시간 안 되돌림(ETH 6σ −0.61σ) → **ETF 후 같은 방향 이어짐**(ETH 4σ 뒤 12시간 +0.24σ) | 시장 성격 변화 확인. 1시간 안 반응이 필요하고 부호가 바뀌어 안 씀 |
-| **빠져나오는 법 5가지** (2단 정리·다시 채우기·뻗을 때 덜기·시간 손절·넓은 추적) | 모두 지금 추적 절반(2ATR)보다 같거나 나쁨 (2017~ 샤프 2.12 → 1.92~2.11) | 지금 유지 |
-| **같은 엔진, 전통 시장** (나스닥100·유로·엔화·금, 비트겟 상품 있음) | 코인 앱과 상관 +0.03이지만 전통 쪽 샤프 2017~ +0.17·ETF 후 −0.14 → 섞으면 1.82 → 1.68~1.39 | 안 씀 |
-| **머신러닝 통합** (재료 49개, 그레이디언트 부스팅·릿지, 6개월마다 걷기 검증) | 시험 상관 2020~23 −0.11·−0.07, ETF 후 +0.05·+0.08 — 앱 흐름 점수(+0.14, 겹침 없이 +0.18)보다 낮고 흐름·추세를 빼면 0 | 안 씀 (학습 R² 0.39 = 과적합) |
-
-- 이번 시험에서도 가장 강한 것은 앱이 이미 쓰는 **돈의 흐름 점수**(ETF 후 유일하게 우연 범위를 넘음).
-""")
-with tab_info.expander("△ 변동성으로 좋은 자리 잡기 — 예측 엔진·눌림 진입·수축 경계 (11-24)", expanded=False):
-    st.markdown("""
-**① 변동성 예측 엔진 (HAR: 1시간 실현변동성 1봉·1일·1주·1달 + 하락 쪽 변동성, 90일마다 다시 맞춤)**
-- 다음 7일 변동성 예측 오차(QLIKE)가 지금 방식보다 BTC ETF 전 0.56→0.35, ETF 후 0.22→0.19 — **더 정확함**.
-- 그러나 그 예측으로 크기를 정하면 샤프 2017~ 1.99 → 1.91 (ETF 전 −0.19, 후 +0.13) → 채택 안 함. 지금 방식도 급등락 때 크기를 줄이는 역할은 충분히 함.
-
-**② 변동성 맞춤 눌림 진입** (앱이 수량 변경을 말하면 마감가 − k×4시간 변동성에 지정가, M시간 뒤 못 닿으면 시장가 · 1시간 봉 체결 시뮬레이션)
-
-| | 비트겟 2022-08~ | 코인베이스 2017-07~ |
-|---|---|---|
-| **마감 직후 지정가(0.02%)** | **샤프 2.14 · 연 +40%** | **2.04 · +30%** |
-| 마감 직후 시장가(0.06%) | 1.93 · +36% | 1.84 · +27% |
-| 늘릴 때 눌림 기다림 (k 0.25~1, 2~8시간) | 1.81~2.12 · 연 −1~−8%p | 1.69~2.04 · −0.4~−6%p |
-| 줄일 때 반등 기다림 | 2.06~2.13 · −1~+1%p | 2.02~2.07 · 0~+1.4%p |
-
-- **눌림을 기다리면 손해**: 앱 신호는 추세라 대개 바로 그 방향으로 가고, 지정가가 체결되는 건 신호가 틀릴 때뿐(평균 체결가가 마감가보다 오히려 나쁨).
-- **진짜 차이는 주문 방식**: 마감 직후 지정가(Post-only, 매수1·매도1호가)와 시장가의 차이가 연 3~4%p, 샤프 0.2. 지정가가 30분 안에 안 되면 그때 시장가.
-
-**③ 수축 경계** (변동성이 1년 중 하위 10%면 크기 상한을 중앙 변동성 기준으로 묶음): 샤프 1.99 → 1.86 → 채택 안 함.
-""")
-with tab_info.expander("△ 변화를 따라가는 분석법 — 적응형 16가지 검증 (11-19)", expanded=False):
-    st.markdown("""
-ETF 뒤 변동성 축소·BTC 우위 같은 구조 변화를 분석법이 스스로 따라가게 만드는 방법들 (코인베이스 BTC 2015~·ETH 2016~, 모두 그 시점까지 자료만).
-
-| 방법 | ETF 전 2017~24.1 | ETF 후 24.1~ |
-|---|---|---|
-| **지금 고정 설정** | **2.24** | **1.82** |
-| 최근 성적 좋은 추세 속도에 무게 (반감기 90·180·365일) | 1.84~2.12 | 1.47~1.87 |
-| 롱·숏 중 최근 잘 맞는 쪽 크게 | 2.17~2.23 | 1.75~1.82 (낙폭 −12%) |
-| 추세장·되돌림장 감지해 크기 조절 | 2.04 | 1.62 |
-| ETH/BTC 추세로 BTC·ETH 비중 기울이기 | 2.24~2.25 | 1.72~1.77 |
-| BTC 롱·ETH 숏 짝 주머니 | 2.38~2.42 | 1.74~1.80 |
-| 6개월마다 최근 1·2년 1등 설정으로 갈아타기 (2019~) | 1.94~1.99 | **1.49~1.72** |
-| 설정 16개 섞어 쓰기 (2019~) | 1.90 | 1.84 |
-
-- **배우는 방식은 모두 지금보다 나쁨.** 2년 성적으로 본 샤프의 오차(±0.9)가 설정 사이 차이(0.3)보다 3배 커서, '최근 1등'은 대부분 운 → 갈아탈 때마다 늦게 따라가고 손해.
-- **앱은 이미 변화를 따라가고 있음** (추정 없이 구조로):
-  - 변동성 목표 크기: BTC 크기 상한 평균 0.81 → 0.98 (+21%), 평균 포지션 0.22 → 0.27 — 출렁임이 줄어든 만큼 자동으로 크게 듦.
-  - 코인별 따로 방향: ETF 뒤 BTC 숏 비율 39% → 47%, ETH 39% → 52%, BTC 롱·ETH 숏 동시 14% — BTC 우위·ETH 약세를 따로 잡음.
-  - 돈의 흐름: ETF 뒤 미국 수요의 예측력이 커진 재료를 이미 사용.
-- 결론: 신호는 고정, 적응은 '크기(변동성)·코인별 방향·흐름'이라는 구조에 맡김. 성적이 몇 달 나빠도 설정을 바꾸지 말 것.
-""")
-with tab_info.expander("△ 프랙탈 예측 검증 — ETF 보정까지 넣은 '닮은 차트' 기법 (11-19)", expanded=False):
-    st.markdown("""
-지금 차트와 닮은 과거 구간을 찾아 그 뒤 흐름으로 예측하는 기법을 두 가지로 만들고, 2019년부터 5일마다 **그때까지 끝난 과거만으로** 예측해 맞혔는지 봄 (BTC·ETH, 다음 10·30·60일).
-
-| 기법 | 보정 | ETF 전 30일 상관 | ETF 후 30일 상관 |
-|---|---|---|---|
-| 경로 겹치기 (60·120일 모양) | 없음 → 크기(변동성) → 시간 0.5~2배 → 17개 코인 → 상황(낙폭·200일선) | −0.11 ~ +0.05 | −0.15 ~ +0.09 |
-| 파동 뼈대 겹치기 (고점·저점 4개 + 진행 중 파동) | 크기·기간·미확정 되돌림·상황 | −0.14 ~ +0.02 | −0.18 ~ +0.08 |
-| (비교) 단순 추세 방향 | — | **+0.12** | +0.05 |
-
-- 30개 넘는 조합 모두 우연 범위(2σ ±0.26~0.37) — 의미 있게 맞힌 칸 없음. 교차 검토: 앞날 정보 사용·예측력을 가리는 오류 없음 (시간 배율 크기 오류는 고친 뒤 다시 돌려도 같음).
-- ETF 보정(변동성으로 크기 맞추기, 시간 늘이고 줄이기)도 예측력을 만들지 못함. 닮은 모양 뒤 흐름이 반반으로 갈리고, 모양에 담긴 정보는 이미 추세가 씀.
-- **다른 코인 사례는 BTC·ETH에 오히려 반대로 작동**(−0.08~−0.29): 알트는 하락장에서 계속 빠지는 경향 → 알트가 많이 섞인 '비슷한 자리 기본 확률'(예: 1년 최저 갱신 81%)은 BTC엔 상한으로 볼 것.
-- 결론: 프랙탈은 **예측이 아니라 시나리오 지도**(어디서 무효화되는지, 어느 가격대가 갈림길인지)로 쓰고, 진입·청산은 확인 신호(앱 추세 전환, 핵심 가격 종가 이탈·회복, 코인베이스 프리미엄 전환)로.
-""")
-with tab_info.expander("△ 돈의 흐름 3차 — 누가 사고파나, 다섯 그룹과 엇갈림 (11-19)", expanded=False):
-    st.markdown("""
-바이낸스 4H 2018-06~2026-11 · 다음 1주·3주 수익 순위상관 (과거 수익·지금 흐름 점수를 뺀 부분 상관, 시간 어긋낸 우주, 앞뒤 절반·두 코인)
-
-| 그룹 | 재료 | 1주 상관 | 판정 |
-|---|---|---|---|
-| 해외 개인·테더 | **테더 프리미엄** (앱 사용 중) | **+0.14** (p=0.00) | 가장 강함 |
-| 미국 현물 | **코인베이스 프리미엄** (앱 사용 중) | +0.08 (p=0.02) | 유지 |
-| 레버리지 개인 | 전체 계정 롱숏 (개미가 롱에 몰리면 ↓) | −0.08 · 3주 −0.12 | 후보 → 탈락 (아래) |
-| 대기 자금 | USDC 30일 공급 증가 | +0.05 · 3주 +0.10 | 2018~22 주머니 −0.33 → 탈락 |
-| 한국 개인 | 김치 프리미엄·업비트 거래 비중 | +0.01~+0.04 | 우연 범위 |
-| 레버리지 | 펀딩·선물 프리미엄·미결제약정·고래 롱숏 | −0.03~+0.03 | 우연 범위 |
-
-- **경우의 수 표**: 미국이 팔고(흐름 낮음) 개미가 롱에 몰린 칸이 3주 뒤 −0.50(변동성 단위)으로 가장 나빴고, 반대 칸은 +0.14. 하지만 곱해지는 효과는 아님(상호작용 p=0.50) → 따로 더해지는 두 효과.
-  흐름×펀딩, 흐름×김프, 흐름×USDC, 흐름×미결제, 가격×미결제 네 칸(새 롱·숏 정리·새 숏·롱 청산) 모두 우연 범위.
-- **개미 롱숏 반대 주머니**: 바로 알면 비트겟 +0.06·바이낸스 +0.13이지만 6시간~2일 늦게 알면 −0.01~−0.13 → 탈락. 앱 서버(미국)에서는 바이낸스 선물 자료가 막혀 있고, OKX·비트겟 대체 자료는 6개월 이하라 검증 불가.
-- **지금 흐름 점수 다듬기** (두 재료 섞는 비율·엇갈릴 때 처리 8가지): 테더만 쓰기가 세 구간 모두 +0.04~+0.29로 가장 가까웠지만 엄격 기준 미달, '센 쪽 따라감'은 비트겟 +0.10이 바이낸스 같은 기간에서 −0.04 → **지금(½·½) 유지**.
-""")
-with tab_info.expander("△ ETF 전후 — 시장이 어떻게 바뀌었나 · 역사 속 같은 변화 · 2032년까지 경우의 수 (11-18)", expanded=False):
-    st.markdown("""
-**① 숫자로 본 변화** (코인베이스 1시간 봉 · 옛날 2015~19 · ETF 전 2020~2024-01 · ETF 후 2024-01-11~)
-
-| | 옛날 | ETF 전 | ETF 후 |
-|---|---|---|---|
-| BTC 연 변동성 (2022~24 이미 55% → ETF 이전부터 이어진 하락 추세) | 75% | 69% | **47%** |
-| BTC 하루 ±5% 넘는 날 | 55일/년 | 44일/년 | **19일/년** |
-| 미국 정규장(23~06시 KST) 변동 비중 | 25% | 26% | **39%** |
-| 코인베이스 거래대금 비중 (바이낸스 현물 대비) | 19~27% | 10~26% | **27~36%** (계속 증가) |
-| 나스닥 하루 상관 (주말 보정) | +0.03 | +0.41 | +0.43 (2025~26 +0.5) |
-| 앱 샤프 BTC · ETH (배율 1, 흐름 주머니 없음) | 2.15 · 2.26 | 1.58 · 1.44 | **1.21 · 1.94** |
-| 코인베이스 프리미엄 → 1주 수익 상관 BTC · ETH | +0.10 · +0.13 | +0.05 · +0.06 | **+0.10 · +0.14** |
-| 테더 프리미엄 → 1주 수익 상관 BTC · ETH | — | +0.08 · +0.15 | **+0.12 · +0.16** |
-
-- 변동은 줄고 미국 시간·미국 거래소로 몰림 → **미국 현물 수요(코인베이스·테더 프리미엄)의 예측력이 ETF 뒤 오히려 커짐**. 앱 '돈의 흐름'이 ETF 시대 핵심 재료.
-- BTC는 추세가 약해지고(60~180일 방향 → 다음 1주 적중 48~53%) ETH는 여전히 추세형(60일 분산비 1.43). 두 코인을 따로 보는 이유.
-- 교차 검토로 뺀 것: 첨도 비교(2020-03-12 하루 −49%가 만든 차이), '미국 정규장 수익 0%'(표준오차 ±17%/년, 우연 범위).
-
-**② 2024-01 → 2026-11 흐름**
-- ETF 출시 46.7k → 2025-10-06 **126k** (ETF 자산 정점 1,695억 달러) → 10-10 사상 최대 청산 190억 달러 → 2026년 ETF 순유출(연초 이후 −20억 달러, 6월 −45억 달러 사상 최악), 헤지펀드 베이시스 청산(13F 보유 35.5만→30.7만 BTC), Strategy 매수 급감(분기 8.5만→0.7만 BTC)·첫 매도 → 2026-07-01 **57.7k (−54%)** → 3분기 +43% 반등(86k) → 11월 65k.
-- 지금 배경: 연준 12월 인상 확률 91%, 미 10년물 5%대, 달러 19개월 고점, ETF 2주 연속 −10억 달러, IBIT 보유자 평균 손실, Strategy 평균 단가 75.5k(시세 아래), 코인베이스 프리미엄 음수 70일 넘게 이어짐.
-
-**③ 역사 속 같은 변화** — '접근성·제도 혁명 → 새 돈이 몇 년 몰림 → 새 돈이 멈추면 깊은 하락 → 긴 바닥 → 다른 매수자가 다음 시대를 엶'
-
-| 사건 | 붐 | 붕괴 | 다시 신고가 |
-|---|---|---|---|
-| 브레턴우즈 종료 1971 → 금 | 41→850달러 (20배, 9년) | 명목 −60%·실질 −80% (19년) | 실질 기준 2025년 |
-| 원자재 지수 붐 2000~08 → 유가 | 147달러 | −75% (5개월) | — |
-| 닷컴 2000 → 나스닥 | 5,048 | −78% (31개월) | 15년 뒤 (2015) |
-| 금 ETF(GLD) 2004 | +341% (7년) | −45% (4년, ETF 1,000톤 매도) | 9년 뒤 (2020) |
-| **BTC 현물 ETF 2024** | **2.7배 (21개월)** | **−54% (9개월)** | ? |
-
-- BTC는 같은 길을 훨씬 빨리 지나는 중. 블룸버그 발추나스(2026-07): "금처럼 큰 상승 뒤 긴 침체 가능 — GLD는 2011년 뒤 8년 박스".
-- 다른 점: 공급이 정해져 있고 반감기 사이클이 아직 살아 있음, 그리고 하락 폭이 사이클마다 얕아짐.
-
-**④ 반감기 사이클** (고점·저점은 지나고 나서 찾은 값)
-
-| 반감기 | 고점까지 | 고점 배수(반감기 가격 대비) | 고점→저점 | 저점까지(반감기 뒤) |
-|---|---|---|---|---|
-| 2016-07 | 526일 (2017-12) | 30배 | −84% (363일) | 889일 |
-| 2020-05 | 547일 (2021-11) | 7.9배 | −77% (377일) | 924일 |
-| 2024-04 | 534일 (2025-10) | **2.0배** | **−54%** (267일, 지금까지) | 801일 (지금까지) |
-
-- 고점 시기는 세 번 다 18개월 전후로 맞았고, 오름폭·하락폭은 크게 줄어듦. **지금은 반감기 뒤 942일 — 앞 두 번의 바닥 시기(889·924일)를 막 지남.**
-- 분석가 의견은 갈림: 사이클 유지파(힐버트·갤럭시) 10월 전후 40~46k 바닥 예상 / 사이클 변화파(비트와이즈·SC) 6~7월이 바닥.
-
-**⑤ 2026-11 → 2032 경우의 수** (앱은 롱·숏 추세 추종이라 하나를 맞힐 필요는 없음 — 경우마다 앱이 어떻게 되는지가 중요)
-
-| 경우 | 줄거리 | 알아차리는 신호 | 앱은 |
-|---|---|---|---|
-| A 사이클 유지·진폭 감소 | 2027 회복 → 2028-04 반감기 → 2029 하반기 고점 → 2030 하락장 | 프리미엄 양수 전환, ETF 순유입 재개 | 2027~29 롱 추세, 2030 숏 추세에서 수익 |
-| B 금 2011형 긴 박스 | 수년간 50~100k 오르내림 | ETF 유출 지속, 반등마다 프리미엄 음수, Strategy 매도 | **가장 불리** (2021·22년처럼 샤프 0.1~0.4) → 배율 낮추기 |
-| C 통화 전환 가속 | 달러 약세·국부펀드·중앙은행 매수로 이른 신고가 | 달러 지수 하락, 금·BTC 동반 강세 | 롱 추세에서 큰 수익 |
-| D 한 번 더 하락 | 매파 연준·고금리·강제 매도로 57.7k 이탈, 40~46k | 57.7k 종가 이탈, 프리미엄 음수 지속 | 숏 추세에서 수익 (2018·22 숏 몫 +0.23~+0.30) |
-
-**⑥ 어느 시기에 비중?** 앱 국면별 샤프(BTC 2015~2026): 반감기~1년 1.73 · 1년~540일 **2.47** · 540~900일(하락장) **0.90** · 900일~다음 반감기 1.99.
-- 국면별로 크기를 바꾸는 규칙(1.25/1.25/0.75/1)은 다섯 구간 모두 +0.05~+0.15였지만 **교차 검토에서 기각**: 경계(540·900일)가 같은 고점·저점에 맞춘 값이고, 경계를 450/810·620/1000일로 옮기면 ETF 뒤 성적이 −로 뒤집힘. 사이클도 3번뿐.
-- 대신 '위험 달력'으로만 사용: **2029-10 ~ 2030-10 (역사적 고점 뒤 하락장 구간)** = 앱이 가장 약했던 시기이자 목표 시점(2030~32) 바로 앞 → 그때 자산이 목표 근처면 이익 일부 인출·배율 낮춤을 미리 정해 두기.
-
-**⑦ ETF 시대에 통하는 차트 읽기** (일봉 신호 뒤 10·30일 수익, 변동성으로 나눈 값 · BTC·ETH × 세 구간)
-- **55일 고점 종가 돌파 → 계속 오름** (BTC ETF 뒤 30일 +0.50) · **20일 저점 종가 이탈 → 계속 내림** (ETH ETF 뒤 30일 −0.61).
-- **20일 저점 근처에서의 반등 롱(꼬리 회복·스프링 포함)은 6칸 모두 −** — 저점 근처는 반등보다 한 번 더 빠지는 쪽이 많았음. 교차 검토: 스프링만의 효과가 아니라 '저점 근처 약세' 한 가지 효과이고, 겹치는 신호를 빼면 표본 20~25개라 크기는 불확실. → **지지선 반등 롱은 추세가 돌아선 걸 확인한 뒤**(4시간·일봉 방향 전환, 20일 고점 회복).
-- 과열(20일선 +1.5σ 위)은 되돌림보다 이어짐 → 과열 숏 금지. 꼬리만 넘은 가짜 돌파 숏도 효과 없음.
-- 변동성이 47%로 줄어 하루 ±5% 날이 19일/년 → **% 손절·목표 대신 ATR(평균 변동폭) 기준**. 큰 움직임은 한국 새벽(23~06시)에 몰림.
-
-**⑧ 시험했지만 넣지 않은 것** (ETF 전 −/+ 와 ETF 후가 엇갈림): 나스닥 20·60·200일 추세 문, 주말 크기 ±25%, 숏 크기 ½, 최근 성적 따라 코인 비중, 반감기 국면 크기.
-- **ETF 일별 자금 흐름 (11-18 추가 검증, 2024-01-11~2026-11-16 731거래일, 파사이드 표와 일치)**: 다음 1일·1주 예측력 0 (흐름이 지난 1주 가격을 따라감, 상관 +0.5).
-  다음 3주는 '가격이 부른 것보다 많은 흐름'이 BTC·ETH +0.16·+0.20 (과거 수익·앱 흐름 점수를 빼도 유지, 우주 p=0.01)이었지만,
-  앱 위에 주머니(×¼~¾)·확신 조절(같은 쪽 크게·반대 작게) 27가지로 넣으면 샤프 −0.35~+0.03 (우주 p 0.31~0.78) → **넣지 않음**. 앱 흐름 점수와 상관 +0.47 — 이미 코인베이스·테더 프리미엄과 추세가 담고 있는 정보.
-""")
+st.set_page_config(page_title="▲", page_icon="▲", layout="centered",
+                   initial_sidebar_state="collapsed")
+st.markdown(f"<style>{L.CSS}</style>", unsafe_allow_html=True)
+
+
+@st.cache_resource
+def get_store() -> dict:
+    """모든 접속(폰/PC)이 분석 결과를 공유 → 접속할 때마다 새로 스캔하지 않음."""
+    return {"lock": threading.Lock(), "result": None, "log": "", "error": None, "scan_cfg": None,
+            "live_at": None, "live_log": "", "bt": None, "bt_error": None}
+
+
+store = get_store()
+if _reloaded:  # 예전 엔진으로 만든 결과는 버리고 새 엔진으로 다시 분석
+    for _k in ("result", "port", "port_key", "mval", "hvol", "export", "sim"):   # 연구실 결과는 데이터라 유지
+        store[_k] = None
+    store["lab_cfg_loaded"], store["force_rescan"] = False, True
+for _k, _v in {"lab": None, "lab_error": None, "lab_cfg": None, "lab_cfg_loaded": False,
+               "force_rescan": False, "hvol": None, "hvol_error": None, "port": None, "port_key": None,
+               "port_error": None, "sim": None, "mval": None, "mval_error": None,
+               "export": None, "export_name": None, "export_error": None}.items():
+    store.setdefault(_k, _v)  # 앱이 켜진 채 코드만 바뀐 경우에도 새 항목이 생기도록
+
+
+def kst(ts) -> str:
+    return (pd.Timestamp(ts) + pd.Timedelta(hours=9)).strftime("%H:%M")
+
+
+# v35.9: Streamlit 새 버전은 use_container_width를 없애는 중(경고 → 제거 예정) — 설치된 버전에 맞는 인자를 씀
+try:
+    _WIDE = {"width": "stretch"} if tuple(int(x) for x in st.__version__.split(".")[:2]) >= (1, 50) else {"use_container_width": True}
+except Exception:
+    _WIDE = {"use_container_width": True}
+APP_VERSION = "2026-12-14 v35.9"    # 엔진(crypto_market_regime.APP_VERSION)과 항상 같은 값으로 올릴 것
+st.title("▲")
+_engine_ver = getattr(cmr, "APP_VERSION", None)
+st.caption(f"Bitget 선물용 · 스윙 신호 · 참고용(자동 주문 아님) · 버전 {APP_VERSION}")
+if _engine_ver != APP_VERSION:
+    import os
+    import re as _re
+    _path = getattr(cmr, "__file__", "?")
     try:
-        st.dataframe(pd.DataFrame(CYS["calendar"]).drop(columns=["시험 크기"]), hide_index=True, width="stretch")
-        st.caption("반감기 사이클 달력 (2028·2032 반감기 날짜는 추정, 국면 경계는 과거 세 번에서 본 값이라 앞으로 어긋날 수 있음)")
+        _disk = _re.search(r'APP_VERSION = "([^"]+)"', open(_path, encoding="utf-8").read())
+        _disk_ver = _disk.group(1) if _disk else "버전 표시 없음"
     except Exception:
-        pass
-with tab_info.expander("△ 설정값 조율 — 숫자 20종·조합 500개를 세 구간에서 (11-17)", expanded=False):
-    st.markdown("""
-지금 방식의 모든 숫자(추세·호흡 비중, 보는 기간, 변동성 계산, 완충 폭, 흐름 정렬 가중, 파동 차수·배수, 돈의 흐름 비중·한계, 추적 부분익절 거리·몫·시작점, 숏 크기)를 바꿔 봄.
-**고르기** = 코인베이스 2015~2022-07 · 바이낸스 2018-06~2022-07 / **확인** = 비트겟 무기한 2022-08~. 채택은 세 구간 모두 좋아지고 이웃 값도 같은 방향일 때만.
-
-**① 하나씩 74가지** — 세 구간 모두 +0.05 이상은 0개. 세 구간 모두 +인 것은 2개(완충 폭 0.2, 숏 절반 크기 — 뒤쪽은 수익이 줄어 제외).
-- 추세·호흡 비중, 보는 기간, 파동 차수(ATR×4), 돈의 흐름 비중(½), 추적 부분익절(2ATR·절반)은 지금 값이 확인 구간에서 가장 좋거나 이웃과 차이 없음.
-- 흐름 정렬 역가중은 구간마다 정반대: 끄면 2015~22는 +0.5, 2022-08~는 −0.4. 최근 장세에 기대는 규칙이라는 뜻 → 그대로 두되 가장 조심할 부분.
-
-**② 조합 500개** (2~5개 값을 한꺼번에 바꿈)
-- 고르기 구간 상위 25개(평균 +0.37) → 확인 구간 평균 **−0.47**. 과거에 맞출수록 최근엔 나빠짐(두 구간 개선의 상관 −0.10).
-- 확인 구간에서 지금 기본보다 나은 조합은 9%, +0.10 이상은 2% → 지금 값은 이미 꼭대기 근처이고, 더 맞추는 건 우연을 고르는 일.
-
-**③ 채택 1개 — 완충 폭 0.15 → 0.175** (목표 크기가 이만큼 넘게 달라질 때만 수량 변경)
-
-| 완충 폭 | 코인베이스 2015~22 | 바이낸스 2018~22 | 비트겟 2022-08~ | 수량 바뀌는 횟수 (비트겟) |
-|---|---|---|---|---|
-| 0.16 | +0.09 | +0.12 | +0.08 | 374→363번/년 |
-| **0.175** | **+0.16** | **+0.13** | **+0.11** | 374→349번/년 |
-| 0.19 | +0.18 | +0.15 | +0.08 | 374→335번/년 |
-| 0.20 | +0.11 | +0.19 | +0.04 | 374→323번/년 |
-
-이웃 네 값 × 세 구간 12칸이 모두 +, 이유도 분명(자잘한 수량 변경이 줄어 수수료 절약). 비트겟 구간 연 +47%→+49%, 낙폭 −12% 그대로. 작은 개선이며 수익을 크게 바꾸지는 않음.
-""")
-with tab_info.expander("△ 수익 재검토 3차 — 온체인·거시 재료 28개와 목표 계획 (11-17)", expanded=False):
-    st.markdown("""
-**① 아직 안 써 본 재료 28개** — 온체인(활성 주소·거래 수·MVRV·거래소 입출금·해시레이트), 거시(나스닥·VIX·금리·달러·순유동성·신용 스프레드), 공포탐욕.
-판정은 전과 같음: 1주·3주 뒤 수익과의 순위상관, 과거 수익을 뺀 부분 상관, 시간 어긋낸 우주 p, BTC·ETH와 앞뒤 절반이 같은 부호인지.
-
-| 재료 | 1주 상관 | p | 판정 |
-|---|---|---|---|
-| 거래소 순입금 7일·30일 (코인이 거래소로 들어옴) | −0.09 · −0.07 | 0.00 · 0.03 | 두 코인·앞뒤 모두 같은 부호 → 새 정보 |
-| 장단기 금리차 (10년−2년) | +0.11 | 0.00 | 통과하지만 9년에 큰 굴곡 몇 번뿐인 느린 값 |
-| MVRV 30일 변화 · 가격−활성주소 | +0.08 · +0.09 | 0.03 · 0.01 | 과거 수익을 빼면 0 → 추세의 다른 표현 |
-| 나스닥·VIX·달러·실질금리·순유동성·활성 주소·거래 수·공포탐욕 | −0.03~+0.05 | 0.2~0.9 | 우연 범위 |
-
-**② 주머니로 넣어 보면** (지금 기본 = 흐름 주머니 + 추적 부분익절 위에)
-- 거래소 30일 순유출 ×½: 바이낸스 2018-06~2022-07 샤프 1.50→1.92 (우주 p=0.00) · 비트겟 2022-08~ 2.15→2.30, 연 +47%→+55%, 낙폭 −12% 그대로 (p=0.03). 주머니 단독은 BTC·ETH 9년 중 8년이 +.
-- 그러나 창을 14·21·45·60·90일로 바꾸면 비트겟에선 −0.02~+0.04, BTC 단독은 1.93→1.88 → **엄격 기준 미달**. 과거 온체인 자료는 거래소 주소가 나중에 보정된 값이라 실시간보다 좋게 보일 수 있음.
-- 장단기 금리차 ×½: 2.15→2.28이지만 최근 1년 1.71→1.26 · 2026년 손실 → 넣지 않음. 달러 60일: +0.06.
-- 고르는 절차까지 검증(매 분기 그때까지 자료로만 재료 선택): 앱 위에 +0.11, 지금 기본 위에 ×¼ +0.06 · ×½ −0.06 → **새 재료의 실제 몫은 샤프 +0.05 안팎**.
-- 결론: 카드에 '거래소 30일 순유출/순입금' 칩으로 **표시**, 크기 반영은 설정의 시험 옵션(×¼, 기본 끔).
-
-**③ 목표까지 — 수익을 좌우하는 건 재료가 아니라 배율과 '검증 성적이 실전에서 얼마나 남느냐'** (내 수익 탭 '목표 계획')
-- 지금 기본의 4시간 손익을 한 달 덩어리로 다시 뽑아 2032년 말까지 4,000번 (시작 164 USDT + 매달 70):
-
-| 배율 | 과거 그대로: 중앙 · 50억 확률 | 수익 절반: 중앙 | 우위 없음: 중앙 | 도중 낙폭 (보통 → 절반 세계) |
-|---|---|---|---|---|
-| ×1.5 | 0.7억 · 0% | 0.19억 | 0.07억 | −20% → −28% |
-| ×2 | 1.5억 · 0% | 0.25억 | 0.06억 | −27% → −38% |
-| ×3 | 7.7억 · 10% | 0.44억 | 0.05억 | −40% → −55% |
-| ×4 | 36억 · 43% | 0.68억 | 0.04억 | −51% → −69% |
-| ×6 | 530억 · 80% | 1.15억 | 0.03억 | −69% → −85% |
-
-- 넣는 돈 합계는 약 730만원. 50억은 '검증 성적이 그대로 이어지고 + 배율 4 이상 + −50~−70% 낙폭을 버팀'이 모두 맞아야 나옴. 수익이 절반만 나오면 어떤 배율도 50억은 1~8%.
-- 시험한 배율 규칙: 입금 반영 배율(자산이 작을 때만 높게) → 같은 낙폭의 고정 배율과 거의 같음. 성적 확인 뒤 한 칸씩 올리는 사다리 → 좋은 세계에서 ×4의 절반(18억), 나쁜 세계에선 ×2와 비슷하지만 낙폭은 더 큼 → 고정 ×3보다 낫지 않음. 둘 다 채택 안 함.
-""")
-with tab_info.expander("△ 재분석 — 가격 모양 말고 '돈이 실제로 들어오나' (BTC·ETH, 11-09)", expanded=False):
-    st.markdown("""
-**왜 다시 봤나**: 지금까지의 분석(추세·호흡·파동·패턴·거시·지배력·우주 리듬·심리)은 모두 **같은 4시간 가격**에서 뽑은 값이었고, 결국 '추세 추종 하나'로 수렴함.
-그래서 이번엔 가격이 아닌 재료로 다시 봄 — 바이낸스 체결 기록(시장가 매수·매도), 선물 펀딩비·프리미엄·미결제약정·롱숏 비율(2021-12~), 코인베이스·테더 가격 차이, 옵션 내재 변동성(DVOL), 시각·요일, ETH/BTC 짝.
-판정도 바꿈: 규칙 샤프 대신 **정보계수(IC) = 값과 다음 1·3·7일 수익의 순위상관**, 시간만 어긋낸 우주 200번으로 우연 기준, 앞·뒤 절반과 BTC·ETH 모두 같은 부호인지.
-
-**① 무엇이 다음 1주(42봉)를 맞히나** (BTC·ETH 평균 IC, 0.05 넘으면 쓸 만한 수준)
-
-| 재료 | IC (1주) | 우연 p | 앞·뒤·두 코인 일관 | 성격 |
-|---|---|---|---|---|
-| **테더 프리미엄** (코인베이스 USDT−1) | **+0.139** | 0.00 | ○ | 코인 사려는 달러 수요 |
-| **코인베이스 프리미엄** (미국 현물 − 해외) | **+0.104** | 0.00 | ○ | 미국 현물 매수세 |
-| 선물/현물 거래량 비 (바이낸스) | +0.082 | 0.01 | ○ | 빚 낸 참여 (비트겟 자료로는 재현 안 됨) |
-| 전체 계정 롱숏 비율 (개미 쏠림) | −0.075 | 0.02 | ○ | 개미가 롱에 쏠리면 하락 (실시간 장기 자료 없음) |
-| 펀딩비 · 선물 프리미엄 · 미결제약정 · 고래 롱숏 · 옵션 DVOL | −0.05~+0.06 | 0.1~0.6 | 일부 | 약하거나 들쭉날쭉 |
-| 시장가 순매수 · 거래량 급증 · 체결 크기 | ±0.02 | | | 거의 없음 |
-| 시각·요일 (9년, 1시간 봉) | — | | 62개 중 1개만 | 없음 |
-| ETH/BTC 짝 매매 | 샤프 앞 2.09 → 뒤 0.23 | | ✕ | 최근 무너짐 |
-
-- 두 프리미엄은 **과거 수익을 빼도 IC가 그대로**(0.055~0.16) → 지금 앱(추세)과 다른 정보. 앱 수익과의 상관 0.3 수준.
-- 연도별로는 2019~2020·2022·2025에 약하거나 반대 → 늘 맞는 건 아님.
-
-**② 앱에 붙이기 — 주머니(따로 더함)가 기울이기(곱함)보다 나음**
-- 바이낸스 2022-06~ (흐름 4종): 1.58 → 1.89 · 고르는 절차까지 매 분기 '그때까지 자료'로 다시 한 걷기 검증: 1.58 → 1.63~1.73 (선택 편향을 뺀 현실값).
-- **실시간으로 구할 수 있는 재료만**(코인베이스·비트겟, 6시간 봉)으로, 앱이 쓰는 **비트겟 무기한 2022-08~**:
-
-| | 지금 앱 | + 돈의 흐름 주머니 ×0.5 |
-|---|---|---|
-| 샤프 (앞/뒤 · 3등분) | 1.77 (1.73/1.82 · 1.67/1.91/1.71) | **1.95** (2.02/1.89 · 1.81/2.04/2.01) |
-| BTC · ETH | 1.58 · 1.51 | 1.73 · 1.79 |
-| 지난 1년 | 1.02 | 1.71 |
-| 연 수익 · 최대 낙폭 | +36% · −11% | **+54%** · −16% |
-| 시간 어긋낸 우주 300번 | | p = 0.027 |
-
-- 주머니 ×0.25 · ×0.75는 엄격 판정 한 칸씩 미달(1.87 · 1.86) → 가운데 0.5.
-- 주머니 단독 연도별 샤프: 2022 −1.5 · 2023 +1.6 · 2024 +2.1 · 2025 −0.4 · 2026 +1.5.
-
-**③ 하루 기하 성장 (비트겟 2022-08~, 봉 안 반대쪽 끝 청산 반영)**
-
-| 배율 | 지금 앱 | + 돈의 흐름 |
-|---|---|---|
-| 1.5 | 0.12% (낙폭 −17%) | **0.17%** (−23%) |
-| 3 | 0.23% (−32%) | **0.31%** (−41%) |
-| 4 | 0.29% (−41%) | **0.39%** (−51%) |
-| 5 | 0.34% (−49%) | 0.45% (−60%) |
-| 8 | 0.43% (−69%) | 파산 |
-
-- 같은 낙폭에서 비교하면 하루 +0.03~0.05%p. 1%에는 여전히 못 미침(현실적 상한 0.3~0.4%).
-- 주의: 테더·코인베이스 자료가 2021-10부터라 검증 기간이 4.3년뿐, 그중 좋은 시기 비중이 큼.
-
-**⑤ 신뢰도와 익절·손절 다듬기 (11-10)**
-- **신뢰도 모형**: 점수 크기·추세/호흡 성분·주봉·일봉 일치·파동 국면·방향 나이·시작 뒤 유리하게 간 정도·효율비·변동성으로 '지금 방향이 7일 뒤 수익일 확률'을 매년 그 전 해까지로 배워 다음 해를 맞힘.
-  바이낸스 2019~ 표본 밖 구별력(AUC) **0.50 = 못 맞힘** · 비트겟 2023~에 돈의 흐름 일치를 더하면 0.56 (2024 0.56 · 2025 0.50 · 2026 0.64). 신뢰도로 크기를 바꾸면 오히려 나빠짐(1.65→1.51 등).
-  → 카드의 **신뢰도 = 돈의 흐름이 내 포지션과 같은 쪽인지** (강하게 같은 쪽 높음: 맞음 59%·+2.5% / 보통 45~48% / 강하게 반대 낮음: 37%·−2.0%). 크기에는 안 씀.
-- **부분손절 따로 두기**(불리 1·1.5·2·3ATR → ½): 세 데이터 모두 효과 없음 → 손절은 앱의 전환 가격이 맡음.
-- **고정 부분익절**(유리 3·5·8ATR → ½): 모두 나빠짐 — 크게 가는 추세를 일찍 줄임.
-- **추적 부분익절**(유리 2ATR 이상 간 뒤 최고점에서 2ATR 되돌리면 ½) → **채택 (기본 켬)**:
-
-| | 지금 | + 추적 부분익절 |
-|---|---|---|
-| 비트겟 2022-08~ | 1.95 · 연 +54% · 낙폭 −16% | **2.15** · +47% · **−12%** (엄격 통과) |
-| 바이낸스 2017-08~ | 1.62 · +31% · −15% | 1.72 · +27% · −12% |
-| 코인베이스 11년 | 2.04 · +41% · −14% | 2.08 · +33% · −12% |
-| 하루 성장 (비트겟, 낙폭 −50% 근처) | 배율 4: 0.39% (−51%) | 배율 5: **0.44%** (−50%) |
-
-  이웃: 1.5·2.5ATR, 남기는 몫 ⅓·⅔ 모두 비슷하게 좋아짐. 같은 배율이면 연 수익은 줄고 낙폭이 더 크게 줄어듦 → **같은 낙폭이면 배율을 한 단계 올릴 수 있음** (1.5 대신 2가 예전 1.5와 같은 낙폭).
-- **펀딩비 (11-16 확인)**: 앱은 거의 늘 포지션이 있지만 롱 ~55%·숏 ~45%로 갈리고 평균 크기는 자본의 ⅓ 안팎. 펀딩이 +일 때 롱은 내고 숏은 받아 상쇄됨.
-  실제 8시간 펀딩 기록(바이낸스)으로 다시 계산: 비트겟 2022-08~ 배율 1.5에서 연 −1% 안팎 (연 +81% → +79%, 샤프 2.19 → 2.16) · 2020~21 과열장은 연 −4~−6%.
-  지금까지 모든 검증은 '롱만 연 10% 냄, 숏은 못 받음'으로 더 불리하게 계산해 왔음 → 실제 펀딩이 가정보다 조금 덜 깎음. 카드에 지금 펀딩과 하루 금액 표시.
-- 카드의 말: **진입 · 추가 · 부분익절 · 부분손절 · 익절 · 손절 · 뒤집기 · 유지 · 관망**. 익절/손절은 평단(앱이 그 방향을 시작한 마감가, 또는 설정에서 넣은 내 평단) 대비 그 가격에서 수익이냐 손실이냐로 가름.
-
-**④ 경우의 수 재검토 (2차, 11-09 오후) — 더 나은 길이 있나**
-
-| 시험한 것 | 결과 |
-|---|---|
-| 김치 프리미엄 (업비트 ÷ 코인베이스×환율, 2017~) | IC +0.02 (우연 p 0.4~0.7) — 정보 없음 |
-| 스테이블코인 발행 증가 7·30일 (2017~) | IC +0.04 (p 0.3~0.4) — 약함 |
-| 미결제약정 × 가격 4분면 (새 돈 / 청산) | BTC·ETH가 서로 다른 방향 — 기각 |
-| 앱이 방향을 바꿀 때 흐름이 같은 쪽이면 믿기 | 전환 뒤 구간 손익 차이 없음 — 기각 |
-| 흐름 쓰는 법 10가지 (강한 반대면 앱 0·½, 같은 쪽 1.5배, tanh, 계단, 기울이기, 1일 프리미엄, 7일 변화 섞기) | 바이낸스 2018-06~2022-07에서 고르고 비트겟 2022-08~에서 확인 → **지금 기본(주머니 0.5)을 이긴 것 없음** |
-| CME 주말 갭 메우기 | 5일 안에 60~64% 메워지지만 메우는 쪽으로 걸면 손실(BTC 72시간 −0.26%) — 변동성 때문이지 돈이 되는 패턴 아님 |
-| 옵션 만기(매달 마지막 금요일) 전후 | 만기 뒤 1주 +1.1~2.0% vs 평소 +0.4~0.6%, 표준오차 범위 안 — 참고만 |
-| 변동성 예측으로 크기 (HAR · 느린 σ · DVOL 섞기) | DVOL 반반이 +0.07, 나머지 나빠짐 — 기각 |
-| 펀딩비 받기 (현물 롱 + 무기한 숏) | 2020~21 연 17~38% → 2025~26 연 2~5% — 지금은 할 가치 낮음 |
-
-- **조심할 점**: 테더 자료가 없던 2018-06~2022-07에 코인베이스 프리미엄만으로 주머니를 붙이면 앱이 1.73 → 1.62로 오히려 나빠짐. 지금의 효과는 대부분 **테더 프리미엄**과 2022년 이후(현물 ETF·기관 시대)에서 나옴 → 시대가 바뀌면 약해질 수 있음.
-- **실전용 경우의 수** (비트겟 2022-08~, 앱 포지션 × 돈의 흐름 → 다음 7일 그 포지션 손익): 강하게 같은 쪽(시간의 18%) **+2.5% · 맞음 59%** / 약하게 같은 쪽 +0.2% · 48% / 약하게 반대 −0.1% · 45% / 강하게 반대(6%) **−2.0% · 37%**. 카드의 '지금 경우' 줄이 이 표.
-""")
-
-with tab_info.expander("△ 엘리어트 파동 다시 세기 — 5파·3파 판별법 · ABC·플랫 경우의 수 (BTC·ETH 11년, 11-09)", expanded=False):
-    st.markdown("""
-**바로잡기**: 지난번 '5파는 약하다와 반대'는 **같은 방향 꼭짓점이 다섯 번 이상 이어진 것**을 센 값이라 엘리어트 5파가 아니었음. 이번엔 규칙(2파는 시작점 안 깸 · 3파가 가장 짧지 않음 · 4파는 1파와 안 겹침)을 통과한 충격파만 5파로 셈.
-파동 크기 = 변동성 단위 (4시간 ATR의 2배 소 · 4배 중 · 8배 대).
-
-**① 규칙대로 센 5파 — 정말 약한가** (실제 vs 방향만 무작위로 섞은 거울 우주 60개)
-
-| | BTC | ETH | 무작위 | 판단 |
-|---|---|---|---|---|
-| 5파가 3파보다 짧음 (중파동) | 73% | 76% | 5파/3파 0.59 (실제 0.65·0.68) | 규칙(3파가 가장 짧으면 안 됨)이 만든 모양 |
-| 5파 연장 (다른 파동의 1.618배 이상) | 13% | 22% | 5~6% | **진짜 특징** (무작위 60개 모두보다 높음) |
-| 4파 뒤 5파가 3파 끝 못 넘음 (절단) | 45% | 50% | 38% | 약한 특징 |
-| 큰 파동 안에 작은 파동 4·8개 (겹침 구조) | 29% | 36% | | 3분의 1만 교과서대로 |
-
-**② 그 '5파'가 사실은 3파였나** (5파 완성 150번, 그 뒤 가격이 어디를 먼저 넘었나)
-- 5파 끝을 먼저 넘음(추세 연장) **48%** — 무작위도 48%. 그중 68%는 다시 세면 '0·1·2·3(=옛 5)·4·5' 충격파 → **전체의 약 3분의 1은 사실 3파(또는 연장 5파)였음**.
-- 4파 끝을 먼저 깸(교과서대로 조정) 52% → 그 뒤 5파 끝을 다시 넘음 53% / 시작점까지 다 되돌림 45% — 무작위 57% / 41%.
-
-**②-1 5파냐 3파냐 판별법 (11-09, 5개 차수 442번 · 거울 우주 100개)**
-- 확인 순간 단서 19개(파동 비율 7 · 시간·속도 · 5파 안 하위 파동 수 · RSI 다이버전스 · 거래량 · 채널 스로오버 · 상위 흐름) + 되돌림이 진행되는 동안 단서 7개(깊이 · 하위 파동 수 · 되돌림이 5파 충격파 모양인지 · 겹침 · 속도) + 공포·탐욕 + 한 단계 큰 차수 국면:
-  앞 절반으로 배우고 뒤 절반·다른 코인 맞히기 → **거리 비율 위에 더해 준 정보 0** (최고 +0.26비트/100건, 무작위 우주 상위 5%보다 작음).
-- 맞히는 건 **거리 비율** 하나: 지금 가격에서 4파 끝까지 vs 5파 끝까지 → 시험 AUC 0.69. 실제 보정 — 거리 확률 10%→19% · 30%→37% · 50%→51% · 70%→64% · 90%→81% (끝으로 갈수록 덜 극단).
-- **판정이 난 뒤는 강하게 갈림** (뒤 7일 = 42봉, 판정 방향으로):
-
-| 판정 | 횟수 | 뒤 7일 평균 / 중앙 | 맞음 | 무작위 우주 |
-|---|---|---|---|---|
-| 5파 끝 돌파 = **사실은 3파 확정** | 223 | **+5.4% / +1.4%** | 55% | 0 (p=0.00) |
-| 4파 끝 이탈 = '5파 끝' 판정 → 꺾인 쪽 따라가기 | 218 | −1.3% / −0.8% | 46% | 손해 |
-| 판정 뒤 5파 끝 다시 돌파 = **추세 재개** | 113 | **+7.0% / +6.5%** | 59% | 0 (p=0.00) |
-| 판정 뒤 시작점 이탈 = **추세 전환** | 104 | **+6.2% / +3.6%** | 62% | 0 (p=0.00) |
-
-- 상승·하락, BTC·ETH, 앞·뒤 절반, 차수 5개 모두 같은 방향. → **극점(5파 끝·시작점) 돌파만 믿고, 중간(4파 끝) 이탈은 믿지 않기.**
-- 앱 크기 규칙(판정 뒤 7일 그 방향 1.5배·반대 ½)으로 넣으면 11년 2.04 → 2.12 (앞 +0.10 · 뒤 +0.05 · BTC +0.07 · ETH +0.08), 비트겟 5년 1.55 → 1.57 — 엄격 기준(+0.10) 미달 → 크기엔 안 쓰고 차트 위 '5파·3파 판별' 줄로만 표시.
-
-**③ 조정 파동 (ABC 지그재그 · 정규/확장/러닝 플랫 · 삼각형)**
-- 비율: 러닝 플랫 29~33% · 기타 조정 31~37% · 지그재그 12~19% · 확장 플랫 12~14% · 정규 플랫 6~8% · 삼각형 거의 없음 → **무작위와 거의 같음** (30·31·18·16·4%).
-- 조정이 끝난 뒤 추세 재개 비율도 무작위와 비슷 (러닝 플랫 76~100% vs 93% · 지그재그 0~10% vs 15%).
-- 패턴별 매매(지그재그·플랫·삼각형 끝 재진입, 교대 원칙 5파, 절단 5파 뒤 역추세): 대부분 샤프 0 근처, 앞·뒤 절반 뒤집힘. 앱에 더하면 12개 모두 기각.
-- **거래량까지 본 조정 돌파 (11-10, 바이낸스 현물 2017-08~, 447번)**: 추세 뒤 조정(지그재그·플랫·삼각형)이 끝나고 범위를 처음 벗어나는 봉.
-  추세 쪽으로 돌파한 비율 43% — 무작위 44%와 같음 (플랫 61% vs 64%, 지그재그 35% vs 36%) → **모양으로 방향은 못 맞힘**.
-  하지만 '조정 동안 거래량이 줄고(뒤 절반/앞 절반 < 0.85) 돌파 봉 거래량이 1.5배 이상'인 117번은 돌파 쪽으로 7일 평균 +0.54σ(+2.3%), 무작위 +0.01 (p=0.00), BTC·ETH·앞뒤 절반 모두 + · 거래량 확인 없는 330번은 +0.13σ(우연 범위).
-  맞은 비율은 39~57%라 평균은 가끔 크게 가는 쪽에서 나옴. 앱 크기에 넣으면 바이낸스 1.62→1.69 · 비트겟 1.80→1.77 → 기각 (추세 신호가 이미 그 돌파를 타고 있음).
-- 이전 시험: 삼각형·박스·깃발 돌파(4H 5년) 적중 48~52%, 대칭삼각형 아래 돌파는 오히려 반대(35%) · 변동성 수축(볼린저 폭 하위 20%) 뒤 변동성은 1.2배로 커지지만 첫 돌파 방향은 46~48%.
-
-**④ 경우의 수 엔진 — 꼭짓점이 확인된 순간 국면별로 다음 파동이 직전 꼭짓점을 넘을 확률 (중파동)**
-
-| 국면 | 횟수 | 돌파 (앞 절반 / 뒤 절반) |
-|---|---|---|
-| 2파 완성 (높은 저점 · 하락이면 낮은 고점) | 615 | **61% / 58%** |
-| 4파 완성 (0-4 유효) | 106 | **68% / 60%** |
-| A·B파 완성 | 148 | 37~48% |
-| 3파 완성 · 5파 완성 | 466 | 20~32% |
-| 전체 평균 | | 44% / 45% |
-
-- 앞 절반에서 고른 두 국면(2파·4파 완성)을 그대로 크기 조절에 씀: **새 파동과 앱 방향이 같으면 1.5배, 반대면 ½**, 그 꼭짓점을 종가로 되돌아 넘으면 해제.
-- 확인: 같은 개수의 꼭짓점을 무작위로 고른 200번 → 개선 평균 +0.02, 상위 10% +0.09 vs 채택 **+0.16** (무작위가 이 이상 0%). BTC p=0.06 · ETH p=0.01.
-- 힘의 출처: '2파 완성만' +0.17 ≈ 채택(+0.16), '4파만' −0.02, 모든 꼭짓점 +0.06(낙폭 −19%), 나머지 이름표 −0.13, 5파 −0.01, 3파 −0.09. → **실제로 일하는 건 높은 저점·낮은 고점 확인 뒤 새 파동** (다우 이론 = 엘리어트 2파).
-- 돌파 확률 자체는 무작위 우주에서도 비슷하게 높음 (꼭짓점 정의가 만든 부분). 차이는 터진 뒤 길이: 2파·4파 뒤 새 파동 길이 2.3~2.5 vs 3파·5파 뒤 1.8.
-
-**⑤ 채택 → 설정의 '파동 국면 크기' 기본 켬** (엄격 판정 통과)
-
-| | 지금 앱 | + 파동 국면 |
-|---|---|---|
-| 코인베이스 11년 샤프 | 1.89 | **2.04** (BTC +0.08 p=0.02 · ETH +0.19 p=0.00) |
-| 앞 / 뒤 절반 · 3등분 | 2.66 / 1.16 · 2.69 / 1.58 / 1.43 | 2.81 / 1.32 · 2.86 / 1.72 / 1.59 |
-| 지난 1년 | 0.19 | 0.70 |
-| 비트겟 무기한 5년 (앱이 쓰는 시세) | 1.36 · 연 +20% · 낙폭 −13% | **1.55** · 연 +30% · 낙폭 −12% |
-| 이웃 설정 | | 차수 ATR×3~6 모두 ≥ 1.89, 배수 1.25/0.75~2.0/0.5 모두 ≥ 1.93 |
-
-- 지금 중파동 국면은 카드의 '파동' 줄, 5파·3파 판별은 차트 위 글로 표시.
-
-**⑥ 하루 1%까지** (배율 1.5 → 낙폭 −50% 안쪽 최고 배율, 봉 안 청산 반영)
-- 2022~2026: 하루 0.10% → **0.21%** (배율 4, 낙폭 −44%) · 베어트랩까지 0.25%.
-- 최근 2년: 0.12% → **0.28%** (배율 4, −43%) · 베어트랩까지 0.31%.
-- 가장 좋았던 2016~2018: 배율 10에서 1.03% (−69%) — 1%는 그 시대에만 닿음. 지금 시대 샤프 1.4~1.8 < 필요 2.7.
-""")
-
-with tab_info.expander("△ 하루 1% 기하 복리 — 배율별 성장 지도 (11-09 · 파동 국면·돈의 흐름 포함)", expanded=False):
-    st.markdown("""
-**목표**: 수익일·손실일이 섞인 실제 결과를 복리로 쌓아 하루 평균 기하 성장 1% = 1년 37.8배.
-**조건**: 로그 성장의 최대치는 샤프²/2 → 연 샤프 **2.70 이상**(켈리 배율, 낙폭 매우 큼) 또는 3.11(켈리 ½)이 몇 년간 유지돼야 함.
-
-| 배율 | 2022~2026 하루 / 1년 | 최근 2년 하루 / 1년 | 최대 낙폭 |
-|---|---|---|---|
-| 1 | 0.07% / 1.27배 | 0.08% / 1.34배 | −13% |
-| 1.5 (기본) | 0.10% / 1.42배 | 0.12% / 1.54배 | −19% |
-| 2 | 0.12% / 1.57배 | 0.15% / 1.75배 | −24% |
-| 3 | 0.17% / 1.87배 | 0.22% / 2.22배 | −35% |
-| 4 | 0.21% / 2.17배 | 0.28% / 2.73배 | −44% |
-| 5 | 0.24% / 2.43배 | 0.33% / 3.28배 | −52% |
-| 8~12 (한계) | 0.29% | 0.47% | −72~−88% |
-| 12 이상 | 2022~ 파산 (FTX 같은 4시간 급락 한 번) | | |
-
-- 지금 앱 기본(흐름 정렬 역가중 + 파동 국면 크기) 그대로, 비용·롱 펀딩·봉 안 최저가 청산까지 반영한 실제 복리 (BTC·ETH 코인베이스 4H).
-- 돈의 흐름 주머니를 더하면(비트겟 2022-08~): 배율 1.5 하루 0.12% → 0.17%, 배율 4 0.29% → 0.39% (낙폭 −41% → −51%) — '재분석' 펼침 참고.
-- 가장 좋았던 2016~2018년(샤프 3.14)은 배율 10에서 하루 1.03% (낙폭 −69%) — 1%에 닿은 유일한 시대.
-- 지금 시대 샤프 1.4~1.8 → 현실적 최대 하루 0.2~0.3% (1년 2~3배). 베어트랩을 더하면 +0.03~0.04%p.
-- 지난 1년 성적으로 배율을 정하는 방식(켈리 ½, 최대 10)도 2022~ 하루 0.12%, 최근 2년 0.21% (낙폭 −54%).
-- 1%로 가려면 서로 독립적인 수익원(샤프 1짜리 7~8개)이 필요한데, BTC·ETH(상관 0.9)의 추세 추종은 사실상 하나.
-- 표의 배율은 지나고 나서 본 값 — 앞으로도 같다는 보장 없음. 4~5는 자본이 절반까지 줄어드는 구간을 견딜 수 있을 때만.
-""")
-
-with tab_info.expander("△ 4원칙 — 이 매매법이 따르는 원리 (5년 검증)", expanded=False):
-    st.markdown("""
-**① 손실은 짧게, 이익은 길게 — 참. 이 방식의 본질**
-- 거래 900개 중 이긴 건 26%뿐. 하지만 평균 이익 +2.5%(8.6일 보유) vs 평균 손실 −0.6%(2.4일) → 손익비 4.4.
-- 상위 10% 거래가 순이익 전체(254%)를 만듦. → **작은 손실이 연달아 나도 신호를 건너뛰지 말 것.** 큰 추세 하나를 놓치면 1년 수익이 사라짐.
-- 출구를 손봐도(2ATR 조기 손절, 3ATR 추적 연장) 더 좋아지지 않음 — 이미 '틀리면 금방 방향이 바뀌어 작게, 맞으면 길게' 구조.
-
-**② 힘이 다하면 꺾인다 — 위쪽은 거짓, 아래쪽은 반쪽**
-- 위로 과열(EMA20보다 3ATR 위)되면 24시간 뒤 더 오른 비율 54~58%. **과열이라고 숏 치면 손해** (과열 역매매 샤프 −1.12).
-- 아래로 과열되면 58~59%가 반등하지만, 틀릴 때 훨씬 크게 빠져 9가지 변형 모두 손해. **떨어지는 칼은 잡지 않음.**
-- 포스터의 반전 패턴(쌍봉·H&S·쐐기·원형·하모닉) 전체도 손해(샤프 −0.69). 추세는 생각보다 쉽게 안 꺾임.
-
-**③ 모였다가 터진다 — 변동성은 참, 방향은 거짓**
-- 변동성이 눌린 뒤(볼린저 폭 하위 20%) 다음 4일 변동성이 1.2배로 커짐.
-- 하지만 처음 터진 방향은 46~48%로 오히려 반대가 많음. **첫 돌파를 쫓지 말고, 추세 신호가 확인된 뒤 따라감** (이 방식이 자동으로 그렇게 함).
-
-**⑨ 위에서 아래로 — 큰 흐름의 '전환'은 일봉·4시간으로 미리 보이지만, 다음 주 '방향'은 안 보인다**
-- 주봉 방향 × 일봉·4시간이 따르는지 거스르는지 = 8가지 상태. 일봉·4시간이 모두 주봉을 거스르는 '깊은 조정'이면 4주 안에 주봉 흐름이 뒤집힌 비율 70~80%, 세 시간대가 같은 '순풍'이면 30%대 (앞뒤 일관, 구별력 0.65~0.67).
-- 하지만 다음 1주 가격 방향은 8개 상태 모두 통계적으로 의미 없음 → 상태만 보고 롱·숏을 정하면 안 됨. 배지의 '상태'는 큰 흐름이 바뀔 가능성을 가늠하는 참고 정보.
-- 약한 경향(두 기간 같은 방향, 확정은 아님): 상승 주봉 속 깊은 조정은 다시 오르는 편(+0.9%/주), 하락 주봉 속 짧은 반등 뒤엔 다시 내리는 편.
-
-**⑧ 흐름 정렬의 역설 — 주봉·일봉·4시간이 다 맞을 때가 가장 나쁘고, 4시간이 큰 흐름을 거스를 때가 가장 좋다** (기본 적용)
-- 4시간 포지션 성과(5년): 세 시간대 모두 같은 방향(보유 54%) 샤프 0.33|0.60 · 하나만 같음 1.47|1.80 · 일봉·주봉 모두 반대(11%) 1.85|2.66 (앞|뒤).
-- 해석: 모두 같은 방향 = 모두가 아는 늙은 추세. 새 흐름은 언제나 낡은 큰 흐름을 거슬러 시작함. 주봉을 따르는 엘더식 필터는 오히려 손해(0.50).
-- 그래서 크기를 거꾸로: 모두 같음 ½ · 하나만 같음 1 · 모두 반대 1.5배 → 샤프 1.04 → 1.36, 낙폭 −19% → −13%. 일봉·주봉 정의 5가지로 바꿔도 모두 개선(1.16~1.36).
-- 평균 노출이 0.72배로 줄어서 같은 수익을 원하면 배율을 올림: 지정가 기준 배율 1.5 → 연 +31%·낙폭 −17%, 2.0 → 연 +42%·낙폭 −22%.
-
-**⑦ 차트 속 사람 심리 — 남는 건 '쏠림'과 '손절', 반대매매 심리는 안 통함** (일봉 2018~2026 + 공포·탐욕 지수)
-- 쏠림·과소반응은 참: 하루 +2σ 급등 뒤 5일 +2.4%(60% 상승), −2σ 급락 뒤 −1.2% — 두 기간 모두, 추세 통제 후 t=3.8. 이 방식의 추세·호흡이 바로 이 심리를 따라감 (더해도 개선 없음, 상관 0.38).
-- '공포에 사고 탐욕에 팔기'는 거짓: 극단 공포 뒤 20일 수익은 평소와 같음(+1.7%), 탐욕일수록 오히려 더 오름(최근 4년은 효과 사라짐).
-- 처분 효과(평균단가 위·아래), 52주 고점 기준점: 추세를 빼면 효과 없음.
-- 손절 사냥(베어트랩)만 역행이 통함 — 모두의 손절이 몰린 직전 저점.
-
-**⑥ 가짜 전환에 속지 않는다 — 들어가기 전엔 못 가린다. 대신 '입장료'로 작게 낸다**
-- 5년 전환 860번 중 74%가 가짜(평균 −0.6%, 2.4일 만에 끝), 26%가 진짜(평균 +2.6%, 8.4일). 가짜 손실 합계 −361% vs 진짜 이익 합계 +577%.
-- 전환 순간 단서 12가지(기간 일치도·연속봉·거래량·변동 확대·고점/저점 돌파·일봉 흐름·BTC/ETH 동반·종가 위치·신호 세기·혼조·변동성·경로 곧음)를 다 합친 모델도 뒤 기간 구별력 AUC 0.54 (동전 수준).
-- '확인되면 진입' 필터 5종(0.60~1.05), 분할 진입 6종(0.89~1.04) 모두 기준(1.04)보다 낫지 않음 — 가짜를 거르면 진짜의 앞부분도 같이 놓침.
-- 그래서 속지 않는 법 = **가짜가 연달아 와도 계속 따라가기.** 연속 가짜 평균 4번, 10번 중 1번은 7~9번, 5년 최장 BTC 18번(그 코인 몫 −12.6%)·ETH 15번. 배지에 지금 연속 횟수를 표시.
-
-**⑤ 상황마다 방법을 바꾼다 — 거짓. 바꾸는 건 '방법'이 아니라 '크기와 반응 속도'**
-- 기존 7종(이평선·돈치안·MACD·RSI·볼린저·일목·슈퍼트렌드) + 자체 + 새 관점 4종, 15가지 대회에서 이 방식이 1등 (샤프 1.04, 2등 호흡 0.90, 기존 최고 MACD 0.66, RSI·볼린저 역추세 −1.2).
-- 상승·하락·횡보 × 변동성 6가지 상황별 1등이 다음 기간엔 이어지지 않음 (앞·뒤 상관 −0.03). 매달 상황별 최고 방법으로 갈아타면 샤프 0.04~0.56 (그대로 유지 1.37).
-- 이 방식은 이미 상황에 맞춰 연속적으로 변함: 변동성 커지면 크기 자동 축소, 호흡(4H 연속봉)이 새 흐름에 빨리 반응, 추세는 7~90일을 섞어 빠름·느림을 같이 봄.
-
-**④ 모두가 아는 자리는 잘 안 온다 — 둥근 숫자는 거짓, '손절 자리'는 참**
-- BTC 80,000·ETH 2,500 같은 둥근 숫자도 다른 가격대와 똑같이 93~96% 도달함.
-- 진짜는 **모두가 손절을 걸어둔 직전 저점 아래를 쓸고 3봉 안에 되돌아오는 베어트랩** → 롱 (적중 58%, 앱과 합산 샤프 1.04 → 1.26). 반대(불트랩)는 안 통함. 설정에서 '베어트랩 추가'로 켬 (설정값을 바꾸면 약해지는 점은 주의).
-""")
-
-with tab_info.expander("△ 코인별 독립 분석 — BTC × 테더 도미넌스 · ETH × TOTAL2·3 · 강도별 흐름 (11-05)", expanded=False):
-    if DOM:
-        import dominance_live as DL
-        st.caption(f"지금 ({DOM['date']}) · USDT.D {DOM['usdt_d']:.2f}% {DL.arrow(DOM['usdt_d_tr'])} · USDT 발행량 30일 {DOM['usdt_30']:+.1%} · BTC.D {DOM['btc_d']:.1f}% {DL.arrow(DOM['btc_d_tr'])} · ETH.D {DOM['eth_d']:.1f}%"
-                   f" · TOTAL3(스테이블 제외) {DL.arrow(DOM['t3_tr'])} 30일 {DOM['t3_30']:+.0%} · 알트 비중 {DL.arrow(DOM['alt_tr'])} · ETH/알트 {DL.arrow(DOM['eva_tr'])} (화살표 = 20·50·100일 방향)")
-    st.markdown("""
-**같은 규칙, 각자의 데이터** — BTC와 ETH는 각자 가격으로 신호·크기·전환 가격·흐름 정렬을 따로 계산합니다.
-- ETH 변동이 BTC의 1.33배 → 같은 금액이면 ETH 크기가 자동으로 작아짐. 일별 상관 0.71 (2016년 0.26 → 2026년 0.91로 점점 같이 움직임).
-- 같은 시각 앱 방향이 같았던 시간 74%, 반대 25%.
-- 코인마다 설정을 따로 골라 보니(18가지 중 앞 절반 1등) 뒤 절반에서 BTC 18위(0.62 vs 지금 0.95), ETH 13위(0.95 vs 1.11) → 따로 맞추면 과거에만 맞음. **규칙은 공유, 데이터는 독립**이 가장 좋았음.
-
-**BTC × 테더 도미넌스(USDT.D, 2020~)**
-- USDT.D 방향은 BTC 자기 추세와 79% 같음(상관 0.77) — BTC 가격이 분모에 들어 있어 거의 같은 정보.
-- 'USDT.D가 30일 오르면(공포) 다음 30일 BTC가 더 오름' 경향(t=3.0)은 앞 절반에만 있고 뒤 절반엔 없음. USDT 발행 속도는 관계없음.
-- 규칙 4가지(USDT.D 반대로 매매, 발행 속도로 매매, 어긋나면 ½ 두 가지) 모두 기각.
-
-**ETH × 알트 시장(TOTAL2·TOTAL3)**
-- TOTAL3 방향도 ETH 자기 추세와 79% 같음, 앞서거나 뒤서지 않음(같은 날 함께 움직임).
-- 규칙 7가지(TOTAL3·TOTAL2 추세대로, 어긋나면 ½, 알트 비중, ETH/알트 강약, 스테이블 제외) 모두 기각 — 가장 나은 'TOTAL2와 어긋나면 ½'도 +0.08로 기준 미달.
-- ETH는 최근 1년 앱 성적이 마이너스(샤프 −0.43, 코인베이스 기준)였고 알트 지표로 걸러도 나아지지 않음.
-
-**강도별 흐름 (7일 변화 ÷ 지난 1년 보통 크기 = σ, 5단계)**
-
-| 테더 도미 7일 | 시간 | 그 주 BTC / ETH | 다음 30일 BTC / ETH (오른 비율) | 다음 주 흔들림 |
-|---|---|---|---|---|
-| 강한 하락 (≤ −1.5σ) | 5% | +17% / +20% | +7.5% (68%) / +11.3% (63%) | 보통 |
-| 하락 | 22% | +8% / +11% | +4.0% / +6.0% | 보통 |
-| 보합 | 47% | +1% / +1% | +4.4% / +5.8% | 보통 |
-| 상승 | 20% | −6% / −8% | +4.5% / +3.3% | 보통 |
-| 강한 상승 (≥ +1.5σ) | 6% | −14% / −17% | −0.4% (47%) / −2.1% (39%) | **1.4배** |
-
-| TOTAL3 7일 (2021-05~) | 그 주 ETH / BTC | 다음 30일 ETH / BTC (오른 비율) |
-|---|---|---|
-| 강한 하락 | −18% / −13% | −3.7% (38%) / −0.3% (52%) |
-| 보합 | 0% / 0% | +2.5% / +2.2% |
-| 강한 상승 | +16% / +12% | +2.0% / +2.2% |
-
-- **같은 주**: 테더 도미와 코인은 거울처럼 반대, TOTAL3와 코인은 같은 방향. ETH가 BTC보다 1.15~1.4배 크게 움직임 (TOTAL3 1% → ETH 0.93% · BTC 0.67%).
-- **다음 주**: 강도 5단계 모두 평소와 차이 없음 → 예측 안 됨.
-- **다음 30일**: 센 주간의 방향이 조금 더 이어짐 (테더 도미 강한 하락 → 더 오름, 강한 상승 → 덜 오름, 알트 강한 하락 → 약함, 앞·뒤 절반 모두). 단 이것을 규칙(센 주간 뒤 30일 반대 포지션 ½)으로 만들면 BTC +0.01·ETH +0.05로 개선 없음 — 앱의 추세가 이미 같은 성질을 잡고 있음.
-- **관찰 중**: 'TOTAL3 강한 주간 뒤 30일 반대 ½'이 BTC에서 +0.25 (우연 범위 밖)였지만 최근 1년은 나빠졌고 원래 대상인 ETH에선 −0.07 → 채택 안 함.
-- **둘이 따로 놀 때**: 테더 도미만 오르고 TOTAL3는 버티는 주 → 다음 주 BTC −1.5%·ETH −2.2% (앞·뒤 절반 같은 방향), 단 겹치지 않는 표본 13주라 참고만.
-
-→ 두 지표는 **카드 아래 참고 줄**로만 표시 (매매·크기엔 안 씀).
-""")
-
-with tab_info.expander("△ 거시 → 세부 → 경우의 수 (BTC 11년 · ETH 10년, 11-05)", expanded=False):
-    for _n, _m in MAC.items():
-        if _m:
-            arw = lambda x: "▲" if x > 0 else ("▼" if x < 0 else "―")
-            st.caption(f"{_n} 거시 {_m['label']} (합의 {_m['mval']:+.2f}) · " + " · ".join(f"{k} {arw(v)}" for k, v in _m["parts"].items())
-                       + f" · 200일선 {_m['s200']:,.0f} (지금 {_m['dist200']:+.0%}) · 1년 고점 대비 {_m['dd1y']:+.0%} · 기준 {_m['date']} 마감")
-    st.markdown("""
-**1. 거시 방향은 판단할 수 있지만 늘 늦다 (불확정성)**
-- 6가지 거시 정의를 BTC 11년에 시험: 거시 상승장일 때 90일 뒤 평균 +14~21%, 하락장일 때 −2~+5%. 차이는 있지만 **방향 적중 57~63%로 '그냥 늘 롱'(59%)과 비슷**하고, 뒤 절반에선 차이가 줄어듦.
-- 사이클 고점(2017-12·2021-11·2025-10)·바닥(2018-12·2022-11)을 알아채는 데: 가장 빠른 200일선 위/아래도 고점 뒤 평균 32일(이미 −15~−65%), 대신 1년에 6.8번 뒤집힘. 헛신호를 줄인 200일선 기울기는 연 1.6번이지만 평균 112일 늦음. **빨리 알면 헛신호, 확실하면 늦음** — 둘 다 가질 수 없음.
-
-**2. 세부(4시간)는 거시와 상관없이 양쪽에서 번다**
-- 지금 앱을 거시 상태 × 롱·숏 6칸으로 쪼개면 BTC·ETH 모두 6칸 전부 플러스 (상승장 속 숏 샤프 +0.8~1.1, 하락장 속 롱 +0.7~2.1).
-- 그래서 '거시와 같은 방향만', '반대는 절반', '같은 쪽 1.5배', '중립이면 절반' × 거시 정의 3가지 = 12가지 모두 기각 (가장 좋은 것도 +0.07, 우연 범위).
-- 4시간 추세는 이미 거시를 품고 있음: 큰 흐름이 이어지면 같은 방향으로 오래 머물고, 큰 흐름 안의 반대 파도(상승장 속 급락, 하락장 속 반등)도 따로 먹음.
-
-**3. 경우의 수 — 다음 1주는 5가지 중 하나 (변동성 기준, 11년 빈도)**
-
-| 다음 1주 | 빈도 | 그때 지금 앱의 1주 손익 (배율 1) |
-|---|---|---|
-| 곧장 상승 | 약 22% | **+2.5%** |
-| 눌림 후 상승 | 약 2% | +1.3% |
-| 횡보 | **약 58%** | −0.4% |
-| 반등 후 하락 | 약 2% | +0.6% |
-| 곧장 하락 | 약 16% | +0.8% |
-
-- 가장 흔한 횡보에서 조금 잃고, 드문 직진에서 크게 범 → 1주 기대값 약 +0.5%. **예측이 아니라 경우의 수에 대한 대응**으로 돈이 남.
-- 거시·주봉·일봉·4시간·직진도·변동성·200일선 거리 7가지로 '어느 경우가 올지' 학습 → 뒤 5.5년에서 평소 비율보다 0.2~0.4% 나아짐(사실상 없음). 오를지 내릴지 구별 0.51~0.52, 횡보일지 구별 0.59.
-
-**4. 예측이 되는 것과 안 되는 것**
-- 안 됨: 다음 4시간·1주 방향 (0.49~0.52), 가짜 전환 구별 (0.54).
-- 됨: 다음 하루 움직임 크기 (0.75 — 그래서 앱이 변동성에 맞춰 크기를 줄이고 늘림), 4주 안 주봉 흐름 전환 가능성 (0.66 — 카드의 '상태' 줄).
-
-**5. 11년으로 다시 보니**
-- 추세 추종의 힘이 시대가 갈수록 약해짐: BTC 4시간 기본 샤프 2015~2021년 2.31 → 2021~2026년 0.63. 시장이 성숙하면서 쉬운 추세가 줄어듦.
-- 지난번 채택한 흐름 정렬 역가중은 처음 보는 2015~2021년에서 2.31 → 2.02로 오히려 나빴고, 최근 5년에서만 0.63 → 0.96으로 좋았음. 11년 전체 샤프는 비슷(1.95 vs 1.89), 최대 낙폭은 −21% → −14%로 줄어듦 → 기본으로 두되 '수익 개선'은 확실하지 않음.
-""")
-
-with tab_info.expander("△ 우주·물리 렌즈 17개 — 평행우주 검증 (11-05)", expanded=False):
-    try:
-        import cosmos_live as CL
-        _ph, _pn = CL.moon(); st.caption(f"오늘 · 달 {_pn} (위상 {_ph:.2f}) · 2024-04-20 반감기 뒤 {CL.halving_days()}일 — 둘 다 판단에 쓰지 않음 (아래 ⑤·⑦)")
-    except Exception:
-        pass
-    st.markdown("""
-**새 검증법 '평행우주'** — 실제 BTC 성적을 수천 개의 가짜 우주와 비교: ① 포지션을 시간축에서 통째로 민 우주 1000개(롱 편향·매매 횟수는 그대로, 타이밍만 무작위) ② 매 봉 움직임 크기는 그대로 두고 방향만 무작위로 뒤집은 '거울 우주' 200개 ③ 시간을 거꾸로 돌린 우주 ④ ETH 쌍둥이 ⑤ 마지막 1년 ⑥ 설정값을 바꾼 이웃 우주. 실제가 가짜들의 상위 5% 밖이면 '우연'.
-
-| 렌즈 | 관점 | BTC 5년 | 결과 |
-|---|---|---|---|
-| 현재 앱 (추세+호흡) | 기준 | 샤프 +0.87 · 가짜 우주 상위 1% | **통과** — 새 방식으로도 우연 아님 확인 |
-| 오를 때 롱·내릴 때 숏 (5일 효율비 ≥ 0.3일 때) | 양자: 입자 | +1.15 · ETH +1.02 | **통과** — 단 뒤 절반 +0.29로 약해짐, 앱에 더하면 개선 +0.09로 기준(+0.10) 미달 |
-| 횡보 때 박스 하단 롱·상단 숏 | 양자: 파동 | −0.21 · ETH −0.41 | 탈락 — 이걸 붙이면 위 규칙이 1.15 → 0.58로 나빠짐 |
-| 수축 뒤 첫 이탈 따라가기 | 양자: 측정 붕괴 | −0.15 | 탈락 |
-| 변동의 양으로 잰 시간(고유시간) 추세 | 상대성 | +0.31 | 탈락 (우연 범위) |
-| 광속 근접 시 크기 축소 | 상대성: 로렌츠 인자 | −0.13 | 탈락 |
-| 닮은 과거 궤적 다수결 | 혼돈: 로렌츠 아날로그 | −0.96 | 탈락 |
-| 칼만 입자 추적 | 물리: 상태추정 | +0.16 | 탈락 |
-| 티핑 포인트 조기경보(자기상관·분산 상승) | 열역학·생태학 | −0.03 · 전환 구별력 0.45~0.54 | 탈락 |
-| BTC·ETH 상관 붕괴 시 ½ | 양자: 얽힘 | +0.13 | 탈락 (보정 후 우연 범위, 최근 1년 나빠짐) |
-| 렌즈 합의만큼 키움 | 노자: 무위 | −0.02 | 탈락 |
-| 최근 1년 잘 맞은 쪽에 가중 | 헤라클레이토스 | +0.51 | 탈락 (앱 단독보다 못함) |
-| 횡보면 ½ | 상황 적용 | 5년 개선 +0.22, 앱 1.36→1.53 | 거울 우주(p=0.11)·이웃 설정(67%) 미통과, 11년 확인 때 처음 보는 6년(2015~2021)에서 나빠짐 → 탈락·옵션 삭제 |
-| 달: 신월 롱·보름 숏 (11년 일봉) | 우주 | +0.18 (뒤 절반 −0.16) | 탈락 |
-| 지구 자기장 폭풍 뒤 6일 | 우주 | 오히려 폭풍 뒤가 더 오름 | 탈락 |
-| 태양 활동 / 계절(월) | 우주 | +0.36 / +0.19 (뒤 절반 무너짐) | 탈락 |
-| 황금비 0.382·0.5·0.618·0.786 | 자연의 수 | 0.45·0.55·0.70과 똑같음 | 특별하지 않음 |
-
-- **시간의 화살**: 가격을 거꾸로 돌리면 같은 앱 방법이 손실(BTC +1.13 → −0.59). 그런데 '선형 기억'(자기상관)은 0.006으로 정·역방향이 같음 → 앱이 먹는 것은 반복 패턴이 아니라 **되돌릴 수 없는 흐름**(사람들이 늦게 알아채고 따라붙는 과정).
-- **되돌림 진입**: 어느 깊이(0.3~0.8)에서 추세 방향으로 들어가도 무작위보다 스윙 크기의 +5% 안팎 유리 — 추세가 이어지는 성질 때문이고 황금비 자리만의 힘은 없음.
-- **반감기**: 세 번 모두 반감기 뒤 525~546일에 고점, 이후 약 1년 −53~−84%. 지금 929일째. 표본 3개 → 통계 검증 불가, 참고만.
-""")
-
-with tab_info.expander("△ 규칙 (한 번 읽어두기)", expanded=False):
-    st.markdown("""
-- **방향**: 추세(7·14·30·60·90일 수익 방향 평균) 50% + 호흡(같은 방향 4H 봉이 3~6개 이어지면 따라가기) 50%. 점수 ±0.15 안이면 관망.
-- **크기**: 변동성이 크면 작게, 작으면 크게(코인 연변동성 40% 기준) × 배율. 표시된 금액이 '지금 들고 있어야 할 포지션'.
-- **매매 순서**: ① 4H 마감 직후 앱 확인 → ② '지금 들고 있을 포지션'과 내 포지션이 다르면 맞춤 (진입 가격 = 그때 현재가, 지정가) → ③ 다음 마감까지는 '전환 가격'표만 보고 대기.
-- **'판정' 글자 말고 '포지션 금액'을 따를 것**: 롱/숏 글자만 보고 크로스로 뒤집으면 5년 샤프 1.08 → 0.47~0.64, 방향 전환 연 92회 → 222회로 크게 나빠짐. 앱 금액은 작은 흔들림엔 그대로 있도록 계산돼 있음.
-- **바꾸는 때**: 4H 봉 마감 때만. 앱 금액이 바뀌지 않았으면 그대로 둠 — 잦은 매매는 수수료로 수익을 깎음.
-- **지지·저항**: 차트 참고용. "벽 앞에서 기다리기"는 5년 검증에서 수익을 거의 0으로 만들어서 판단에 쓰지 않음.
-- **손절 = 전환 가격**: 따로 두지 않음 — 다음 마감가가 전환 가격을 넘으면 그때 정리. 2ATR·지지저항 손절은 검증에서 오히려 나빴음. 대신 크기 자체가 작게 잡혀 있음. 전환 가격은 마감 때마다 새로 계산됨.
-- **레버리지**: 거래소 설정은 3배 격리면 충분. 실제 위험은 레버리지가 아니라 '명목 금액'이 정함.
-- **롱·숏 모두**: 5년 검증에서 롱 부분 연 +11%, 숏 부분 연 +4%. 숏은 하락장에서 계좌를 지켜줌 (2022년 롱 −17% / 숏 +7% → 합계 −11%).
-- **적중률의 진실**: 강한 신호도 다음 4시간~1주 방향 적중률은 48~54% (동전 수준). 돈이 되는 이유는 '맞을 때 크게, 틀릴 때 작게' — 추세가 길게 이어질 때 크게 먹고, 아니면 금방 방향이 바뀌어 작게 잃음.
-- **주문은 지정가(Post-only)**: 수수료가 편도 0.08% → 약 0.03%로 줄어 5년 샤프 0.79 → 1.04. 검증한 개선안 중 BTC·ETH와 알트 22종 모두에서 확실히 좋아진 건 이것 하나.
-- **바꾸지 않은 것**: 추세·호흡 일치 필터, 완충 확대, 숏 절반, 확신 가중 — BTC·ETH에선 좋아 보였지만 알트 22종에선 나빠져서(과최적 신호) 기각.
-- **추가로 기각한 정보** (11-03): 시장 폭(다른 23개 코인 방향), 일봉 스윙 투표, BTC 선행, 머신러닝 메타 라벨(BTC·ETH 1.04→1.16이지만 알트 1.03→0.98), 코인베이스 프리미엄 — 크기 가중 적중률은 모두 50% 근처 그대로.
-""")
-
-with tab_info.expander("△ 검증 성적 (5년, 과장 없이)", expanded=False):
-    st.markdown("""
-| 방식 (BTC·ETH) | 연 수익 | 최대 낙폭 | 비고 |
-|---|---|---|---|
-| **이 앱 방식 (배율 1)** | **+18%** | **−19%** | 수수료 0.15%면 +11% / −26%, 펀딩비 연 10% 반영 시 +15% / −20% |
-| **이 앱 방식 + 지정가 주문 (배율 1, 펀딩 반영)** | **+21%** | **−19%** | 샤프 1.04, 1년 수익 확률 82% · 배율 1.5면 +31% / −27% |
-| **+ 흐름 정렬 역가중 (기본, 지정가·펀딩, 배율 1)** | **+20%** | **−11%** | 샤프 1.36, 1년 수익 확률 89% · 배율 1.5면 +31%/−17%, 2.0이면 +42%/−22% |
-| 11년 재확인 (코인베이스 2015-07~, 지정가·펀딩) | — | — | 4H 기본 BTC 샤프 2.31 (2015~2021) → 0.63 (2021~) · 흐름 정렬 역가중 2.02 → 0.96 · 추세의 힘이 시대가 갈수록 약해짐, 역가중은 최근 시대에서만 보탬 |
-| 스윙 롱만 (같은 5년) | −3% | −58% | 최근 5년 약함 |
-| 앱 + 베어트랩 (5년, 같은 크기 합산) | +27% | −19% | 샤프 1.04 → 1.26, 그러나 뒤 절반은 1.25 → 1.25 (최근엔 보탬 없음), 설정을 바꾸면 약해짐 (실험 옵션) |
-| 포스터 반전 패턴 전체 (쌍봉·H&S·쐐기·원형·하모닉) | −12% | −55% | 샤프 −0.69 — 4H에서 포스터 방향대로 매매하면 손실 |
-| 캔들 패턴 전체 (약 30종) | −42% | −96% | 샤프 −1.46 |
-| 두 달 모양 반반 (2023-07~ 확인 구간) | +40% | −19% | 샤프 1.47 → 1.72, BTC 1.15 → 1.35 / ETH 1.45 → 1.42 · 2025년 약함 (실험 옵션) |
-| 이 앱 방식 (배율 1.5) | 약 +27% | 약 −28% | 권장 |
-| 지지저항 벽 앞 대기 추가 | +1% | −19% | 버림 |
-| 1회 2% 손실 한도 + 2ATR 손절 | +40% | −61% | 낙폭 너무 큼, 최장 17연패 |
-| 1회 2% + 지지저항 뒤 손절 | +59% | −70% | 수수료 0.15%면 BTC 연 +3%, 낙폭 −75% |
-| 150배 · 증거금 2% | 파산 | — | 0.21% 역행에 청산, 청산율 77~94% |
-""")
-    st.caption("한계: 펀딩비는 맨 위 줄 비고만 반영, 미래에도 같다는 보장 없음, 하루 1% 복리 수준과는 거리가 멂. 소액일 때는 실제 주문 전 일지에 모의로 먼저 기록 권장.")
-
-# 매매 탭 맨 위: 오늘 한 줄
-if SUMM:
-    _todo = [x for x in SUMM if x["kind"] not in ("유지", "관망", "보류")]
-    _hold = [x["nm"] for x in SUMM if x["kind"] == "보류"]
-    _bits = []
-    for x in SUMM:
-        if x["has"] and x["pnl"] is not None:
-            _bits.append(f"{x['nm']} {x['side']} <b style='color:{'#15803d' if x['pnl'] >= 0 else '#b91c1c'}'>{x['pnl']:+.1%}</b>")
-        elif x["has"]: _bits.append(f"{x['nm']} {x['side']} 새로 시작")
-        else: _bits.append(f"{x['nm']} 관망")
-    _head = ((f"<b style='color:#b91c1c'>{'저장값 확인 전' if st.session_state.get('_nf') else '자료 실패'} → {'·'.join(_hold)} 주문 보류</b> · ") if _hold else "") + (("<b>할 일 있음</b> · " + " · ".join(f"{x['nm']} {KNAME.get(x['kind'], x['kind'])}" for x in _todo)) if _todo else ("나머지는 할 일 없음" if _hold else "<b>지금 할 일 없음</b> · 들고 기다리면 됩니다"))
-    top_box.markdown(f'<div style="padding:9px 12px;border-radius:10px;background:{"#fde8e8" if _hold else ("#fff7e6" if _todo else "#f1f7f3")};border:1px solid {"#f5b5b5" if _hold else ("#f3d29b" if _todo else "#cfe5d7")};'
-                     f'font-size:0.92rem;color:#1f2937;margin-bottom:10px">{_head} │ {" · ".join(_bits)} │ 다음 확인 {SUMM[0]["next"]:%H:%M}</div>', unsafe_allow_html=True)
-    _eqt = float(st.session_state.POS.get("eq_ts") or 0.0); _eqd = (_time.time() - _eqt) / 86400
-    if _eqt <= 0 or _eqd >= 7:                                         # 12-14: 자본을 안 고치면 크기가 안 불어남 (1년 안 고침 +95% vs 매주 +135%, research/compound_freq.py)
-        top_box.caption(("△ 자본을 확인한 기록이 없습니다" if _eqt <= 0 else f"△ 자본을 {_eqd:.0f}일째 안 고쳤습니다") + " — △ 설정에 지금 비트겟 총자산을 넣고 '자본 적용' (매주 고치면 연 +135%, 1년 안 고치면 +95%)")
-
-
-@st.cache_data(ttl=600, show_spinner="수익판 계산 중…")
-def load_pos(sym, last_time, flags):
-    import score_live as SC
-    df = data.drop_unclosed(data.fetch_candles(sym, "4H", 1600), "4H")
-    try:
-        fl = load_flow()
-        ser = fl[COINS[sym]]["series"] if (fl and flags[2]) else None
-    except Exception:
-        ser = None
-    try:
-        exz = load_onchain()[COINS[sym]]["series"] if flags[4] else None
-    except Exception:
-        exz = None
-    return SC.positions(df, ser, *flags[:4], ex=exz)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def krw_rate():
-    import requests
-    try:
-        return float(requests.get("https://api.upbit.com/v1/ticker", params={"markets": "KRW-USDT"}, timeout=10).json()[0]["trade_price"])
-    except Exception:
-        return 1400.0
-
-
-def _sim(P, t, cap, mon, m):
-    """score_live 판마다 시작 시각을 받는 방식이 달라(시간대 있음/없음) 둘 다 시도."""
-    import score_live as SC
-    try:
-        return SC.simulate(P, t, cap, mon, m)
-    except (TypeError, ValueError):
-        return SC.simulate(P, pd.Timestamp(t).tz_convert("UTC").tz_localize(None), cap, mon, m)
-
-
-with tab_gain:
-    # ── △ 실전 검증판 (12-13): 같은 기간 앱 기록과 실제 계좌를 나란히 → 최대 배율 6 판정 (입력칸은 계산이 실패해도 그려지게 try 밖) ──
-    VF_M = 3.0                                             # 검증 기간 규칙 배율 (최대 3) — 지금 배율로 다시 계산하면 6으로 올린 뒤 판정이 뒤집힘
-    st.markdown("**△ 실전 검증판 — 최대 배율 5로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
-    _v = st.columns(4)
-    _now_k = pd.Timestamp.now(tz="Asia/Seoul"); _today_d = _now_k.date(); _vmin = (_now_k - pd.Timedelta(days=170)).date()
-    if st.session_state.get("vf_sd") and st.session_state["vf_sd"] < _vmin: st.session_state["vf_sd"] = _vmin
-    if st.session_state.get("vf_sd") and st.session_state["vf_sd"] > _today_d: st.session_state["vf_sd"] = _today_d
-    vf_sd = _v[0].date_input("실전 시작일", min_value=_vmin, max_value=_today_d, key="vf_sd")
-    vf_sc = _v[1].number_input("그날 자본 (USDT)", 1.0, 10_000_000.0, step=10.0, key="vf_sc")
-    vf_nd = _v[2].number_input("그 뒤 입금−출금 (USDT)", -10_000_000.0, 10_000_000.0, step=10.0, key="vf_nd", help="출금은 빼서 넣기 (예: 500 넣고 200 뺐으면 300)")
-    vf_now = _v[3].number_input("지금 비트겟 총자산 (USDT)", 0.0, 10_000_000.0, step=10.0, key="vf_now", help="미실현 손익 포함 총자산. 0이면 △ 설정의 '선물 계좌 자본'을 씀")
-    _vfn = {"sd": str(vf_sd), "sc": float(vf_sc), "nd": float(vf_nd), "now": float(vf_now)}
-    if st.session_state.POS.get("vf") != _vfn: st.session_state.POS = _pos_save({**st.session_state.POS, "vf": _vfn})
-    try:
-        import score_live as SC
-        _flags = (MTF, WAVE, FLOW, TRAIL, EXCH)
-        P_ = {COINS[s_]: load_pos(s_, str(rows[s_][0].index[-1]), _flags) for s_ in COINS if s_ in rows}
-        _cv, _ = _sim(P_, pd.Timestamp(vf_sd).tz_localize("Asia/Seoul").tz_convert("UTC"), float(vf_sc), 0.0, VF_M) if len(P_) == 2 else (pd.Series(dtype=float), None)   # 한 코인 시세가 실패하면 판정 보류
-        _days = (_today_d - vf_sd).days
-        if _cv.empty or _days < 1:
-            st.caption("시작일이 오늘이라 아직 비교할 기간이 없습니다 — 하루 이상 지나면 나옵니다.")
+        _disk_ver = "읽기 실패"
+    if _disk_ver == APP_VERSION:
+        st.error(f"⚠️ 엔진 파일은 새 버전({_disk_ver})으로 바뀌었는데, 실행 중인 앱이 예전 엔진({_engine_ver or '이전 버전'})을 "
+                 "메모리에 그대로 들고 있어요. 앱을 완전히 종료한 뒤 다시 실행해 주세요.")
+        st.markdown("- 내 PC에서 실행 중이면: 실행 창(검은 창)에서 **Ctrl + C**로 끄고 `streamlit run app.py`로 다시 실행\n"
+                    "- Streamlit Cloud면: 오른쪽 아래 **Manage app → Reboot app**")
+    elif _disk_ver > APP_VERSION:
+        st.error(f"⚠️ 엔진 파일({_disk_ver})이 화면 파일 app.py({APP_VERSION})보다 새 버전이에요. "
+                 "app.py와 app_logic.py도 같은 버전으로 교체해 주세요.")
+    else:
+        st.error(f"⚠️ 화면 파일 app.py({APP_VERSION})가 엔진 파일({_disk_ver})보다 새 버전이에요. "
+                 "crypto_market_regime.py를 새 파일로 교체해 주세요.")
+    st.code(f"화면(app.py) 버전: {APP_VERSION}\n엔진 파일(디스크) 버전: {_disk_ver}\n"
+            f"실행 중인 엔진(메모리) 버전: {_engine_ver or '이전 버전'}\n엔진 파일 위치: {_path}\n"
+            f"엔진 파일 크기: {os.path.getsize(_path) if os.path.exists(_path) else 0:,} 바이트", language=None)
+    st.stop()
+
+# 클라우드 영구 저장(GitHub Gist): Secrets에 GITHUB_TOKEN·GIST_ID가 있으면 시작할 때 불러오고, 바뀌면 저장
+try:
+    _gh_tok, _gh_gist = st.secrets.get("GITHUB_TOKEN", ""), st.secrets.get("GIST_ID", "")
+except Exception:
+    _gh_tok, _gh_gist = "", ""
+cmr.configure_cloud_store(_gh_tok, _gh_gist)
+if cmr.CLOUD["enabled"] and cmr.CLOUD["restored"] is None and time.time() - cmr.CLOUD.get("restore_fail_at", 0.0) > 300:
+    with store["lock"]:
+        store["cloud_msg"] = cmr.cloud_restore()
+        store["lab_cfg_loaded"] = False   # 내려받은 연구실 설정을 다시 읽도록
+else:
+    cmr.cloud_sync()
+
+# 전략 연구실에서 적용한 설정 불러오기 (저장 파일 → 한 번만), 매 실행마다 엔진에 반영
+if not store["lab_cfg_loaded"]:
+    store["lab_cfg"] = cmr.load_lab_config()
+    store["lab_cfg_loaded"] = True
+if store["lab_cfg"]:
+    cmr.apply_lab_config(store["lab_cfg"], save=False)
+if "pending_fams" in st.session_state:  # 연구실 설정 적용 직후 신호 유형 선택을 맞춤
+    st.session_state["fams"] = st.session_state.pop("pending_fams")
+if "pending_tsm" in st.session_state:
+    st.session_state["tsm_on"] = st.session_state.pop("pending_tsm")
+
+# ---------------------------------------------------------------- 설정
+with st.expander("⚙️ 설정"):
+    c1, c2 = st.columns(2)
+    balance = c1.number_input("계좌 잔고 (USDT)", min_value=10.0, value=300.0, step=50.0, key="balance")
+    risk_pct = c2.number_input("트레이드당 리스크 (%)", min_value=0.1, max_value=3.0, value=1.0, step=0.1,
+                               key="risk_pct", help="손절가에 닿았을 때 잃는 금액이 계좌의 몇 %인지")
+    c3, c4 = st.columns(2)
+    max_total = c3.number_input("총 리스크 상한 (%)", min_value=1.0, max_value=20.0, value=12.0, step=0.5,
+                                key="max_total",
+                                help="동시에 들고 있는 모든 포지션이 한꺼번에 손절될 때 잃는 합계 상한")
+    open_pos = c4.number_input("지금 보유 중인 포지션 수", min_value=0, max_value=30, value=0, step=1,
+                               key="open_pos", help="프로그램은 거래소 계좌를 볼 수 없어서 직접 입력해야 정확해요")
+    max_n = st.slider("같은 방향 동시 추천 최대 개수", 1, 15, 12, key="max_n",
+                      help="알트코인은 BTC와 같이 움직여서, 같은 방향을 많이 잡아도 분산이 잘 안 됩니다")
+    c5, c6 = st.columns(2)
+    top_n = c5.slider("스캔 코인 수 (Bitget 선물 거래대금 순위)", 10, 150, 100, key="top_n",
+                      help="과거 검증의 '거래량 구간별' 결과에서 플러스가 확인된 구간까지만 늘리세요. "
+                           "바꾼 뒤 '새로 분석'을 눌러야 반영")
+    live_sec = c6.selectbox("가격 자동 갱신(초)", [15, 30, 60], index=1, key="live_sec")
+    tf_choice = st.radio("신호 봉", ["4시간봉 (기본)", "1시간봉 (비교용)"], horizontal=True, key="tf_choice")
+    bitget_only = st.checkbox("Bitget 선물 거래 가능한 코인만", value=True, key="bitget_only")
+    _tsm_default = {} if "tsm_on" in st.session_state else {"value": bool((store["lab_cfg"] or {}).get("tsm"))}
+    c7, c8 = st.columns(2)
+    tsm_on = c7.checkbox("📈 추세 포트폴리오 표시", key="tsm_on",
+                         help="매일 일봉 마감 후 추세가 살아있는 코인을 변동성 비중으로 보유(롱). 연구실에서 통과하면 자동으로 켜져요",
+                         **_tsm_default)
+    c8.caption("포트폴리오 대상: **메이저 + BTC** · v28 시장 관문: BTC가 100일선 위 **그리고** 대상 코인 절반 이상이 "
+               "20일선 위일 때만 보유 (2.5년 검증: 최대 낙폭 −47% → −25%)")
+    port_n = len(cmr.tsm_universe())
+    port_mode = st.radio("포트폴리오 자금", ["신호 매매에 더해서 (권장 · 신호가 메인)", "계좌를 나눠서"], horizontal=True,
+                         key="port_mode",
+                         help="더해서: 신호 매매 수량은 계좌 전체 기준 그대로, 포트폴리오는 계좌의 아래 비율만큼 추가로 보유. "
+                              "나눠서: 계좌를 둘로 나눠 신호 매매 수량이 줄어요. 신호와 합친 검증(2024.10~, 포트폴리오 20%): "
+                              "더해서 → 신호 단독보다 연 수익↑·최대 낙폭 거의 같음(−41%→−42%) / 나눠서 → 수익↓·낙폭↓(−35%)") \
+        if tsm_on else "신호 매매에 더해서"
+    port_overlay = not str(port_mode).startswith("계좌")
+    port_alloc = st.slider("추세 포트폴리오 금액 (계좌의 %)", 10, 100, 20, step=5, key="port_alloc",
+                           help="포트폴리오에 쓰는 금액. 관문이 켜지면 이 금액의 최대 100%(또는 150%)만큼 코인을 보유해요. "
+                                "신호 매매가 메인이면 20~30%를 권해요") if tsm_on else 0
+    port_gross_lbl = st.radio("포트폴리오 비중 합계 상한", ["100% (기본)", "150% (적극)"], horizontal=True, key="port_gross",
+                              help="관문이 켜졌을 때 코인들의 비중 합계 상한. 2.5년 검증: 100% → 연 +26%·낙폭 −25%, "
+                                   "150% → 연 +40%·낙폭 −35%. 실전 기록 90일 전에는 100%를 권해요") if tsm_on else "100%"
+    port_gross = 1.5 if str(port_gross_lbl).startswith("150") else 1.0
+    _cl = cmr.CLOUD
+    if _cl.get("config_error"):
+        st.warning(f"☁️ 기록 저장 설정 확인 필요: {_cl['config_error']} (Streamlit Cloud → 앱 Settings → Secrets)")
+    elif _cl["enabled"]:
+        _when = f" · 마지막 저장 {kst(_cl['last_sync'])}" if _cl.get("last_sync") is not None else ""
+        if _cl.get("last_error"):
+            st.warning(f"☁️ 기록 저장(GitHub Gist) 오류: {_cl['last_error']}")
         else:
-            _live_now = float(vf_now) if vf_now > 0 else float(equity)
-            _r_live = (_live_now - vf_sc - vf_nd) / max(vf_sc + 0.5 * vf_nd, 0.1 * vf_sc)
-            _r_app = float(_cv.iloc[-1]) / float(vf_sc) - 1
-            _ratio = _r_live / _r_app if _r_app > 0 else None
-            _ok = _r_app > 0 and _r_live > 0 and (_ratio >= 0.7 or _r_live - _r_app >= -0.03)
-            w1, w2, w3, w4 = st.columns(4)
-            w1.metric("지난 날", f"{_days}일", f"판정까지 {max(60 - _days, 0)}일", delta_color="off")
-            w2.metric("실전 수익률", f"{_r_live:+.1%}", f"{_live_now - vf_sc - vf_nd:+,.1f} USDT", delta_color="off")
-            w3.metric("같은 기간 앱 기록", f"{_r_app:+.1%}", f"배율 {VF_M:g} · 지정가", delta_color="off")
-            w4.metric("따라온 비율", "—" if _ratio is None else f"{_ratio:.0%}", f"실전 − 앱 {(_r_live - _r_app) * 100:+.1f}%p", delta_color="off")
-            _mx = float(st.session_state.get("mmax", 3.0)) if bmode.startswith("자동") else None
-            if _days < 60:
-                _vd = f"검증 중 ({_days}/60일)" + ("" if _ratio is None else f" · 지금까지 {_ratio:.0%} ({'기준 안' if _ok else '기준 밖'})") + " → 판정 전이라 최대 배율 3 유지"
-            elif _r_app <= 0:
-                _vd = "앱 기록도 손실 구간 → 올릴 근거 없음, 최대 배율 3 유지 (앱이 다시 이익일 때 판정)"
-            elif _ok:
-                _vd = "통과 → △ 설정에서 최대 배율 5로 올려도 됨" if (_mx is None or _mx < 5) else f"통과 · 이미 최대 {_mx:g}" + (" (파동 강화 뒤엔 5 권장)" if _mx > 5 else "")
-            else:
-                _vd = "미달 → 최대 배율 3 유지 · 차이 원인 확인: 시장가 체결 · 마감 뒤 늦은 체결 · 카드와 다른 수량 · 입금 입력 누락"
-            st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{'#f1f7f3' if _vd.startswith('통과') else '#f8fafc'};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_vd}</b></div>", unsafe_allow_html=True)
-            st.caption("같은 기간·같은 시장이라 시장 운은 빠지고 '체결 차이'(수수료·늦음·수량)만 남아 두 달이면 판단 가능 — 앞으로 시장 우위가 약해지는지는 이걸로 알 수 없음. "
-                       f"앱 기록 = 시작일 자본으로 카드대로(배율 {VF_M:g}·지정가·소수점 수량, 30% 허용 폭·¼ 바닥은 빼고 계산). 중간 입금은 수익에서 빼고 기간 절반만 반영. 앱 수익이 작을 땐 실전도 이익이고 차이 −3%p 안이면 기준 안. 낙폭으로 배율이 3보다 낮았던 기간이 길면 실전이 낮게 나옴.")
-        st.divider()
-        curve, TR = _sim(P_, pd.Timestamp(s_date).tz_localize("Asia/Seoul").tz_convert("UTC"), float(s_cap), float(s_mon), float(mult))
-        if curve.empty:
-            st.info("시작일이 너무 최근입니다 — 하루 이상 지난 날을 고르세요.")
-        else:
-            krw = krw_rate()
-            dep = float(s_cap) + float(s_mon) * (len(set(curve.index.tz_convert("Asia/Seoul").to_period("M"))) - 1)
-            now_e = float(curve.iloc[-1]); prof = now_e - dep
-            wk0 = pd.Timestamp.now(tz="Asia/Seoul").normalize() - pd.Timedelta(days=pd.Timestamp.now(tz="Asia/Seoul").dayofweek)
-            _cw = curve[curve.index >= wk0.tz_convert("UTC")]
-            wk = float(curve.iloc[-1] - (_cw.iloc[0] if len(_cw) else curve.iloc[-1]))
-            st.caption(f"{s_date} 부터 앱 카드대로 (배율 {mult}, 지정가, 롱 펀딩 연 10% 가정) 했다면 · 소수점 수량으로 계산 — 실제 최소 단위 때문에 조금 다를 수 있음")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("지금 자산", f"{now_e:,.1f} USDT", f"약 {now_e * krw / 1e4:,.0f}만원", delta_color="off")
-            m2.metric("넣은 돈", f"{dep:,.0f} USDT", f"시작 {s_cap:,.0f} + 매달 {s_mon:,.0f}", delta_color="off")
-            m3.metric("순이익", f"{prof:+,.1f} USDT", f"{prof / dep:+.1%}")
-            m4.metric("이번 주", f"{wk:+,.1f} USDT", f"{wk / max(now_e - wk, 1e-9):+.1%}")
-            depl = pd.Series([float(s_cap) + float(s_mon) * (len(set(curve.index[:i + 1].tz_convert("Asia/Seoul").to_period("M"))) - 1) for i in range(len(curve))], index=curve.index)
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(x=curve.index.tz_convert("Asia/Seoul"), y=depl, name="넣은 돈", line=dict(color="#9ca3af", width=1.5, dash="dot")))
-            fig.add_trace(go.Scatter(x=curve.index.tz_convert("Asia/Seoul"), y=curve, name="자산", line=dict(color="#2563eb", width=2.4), fill="tonexty", fillcolor="rgba(37,99,235,0.08)"))
-            fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=1.08, x=0), yaxis_title="USDT", plot_bgcolor="white")
-            st.plotly_chart(fig, width="stretch", key="gain_curve")
-            if not TR.empty:
-                done = TR[TR["결과"] != "진행 중"]; wins = done[done["결과"] == "익절"]; loss = done[done["결과"] == "손절"]
-                if len(done):
-                    st.markdown(f"**끝난 거래 {len(done)}번** · 익절 {len(wins)} · 손절 {len(loss)} · 본전 {(done['결과'] == '본전').sum()} · "
-                                f"평균 익절 <span style='color:#15803d'>{wins['손익'].mean() if len(wins) else 0:+.2f}</span> USDT vs 평균 손절 <span style='color:#b91c1c'>{loss['손익'].mean() if len(loss) else 0:+.2f}</span> USDT"
-                                + (f" · 가장 큰 익절 {wins['손익'].max():+.2f} ({wins.loc[wins['손익'].idxmax(), '코인']} {wins.loc[wins['손익'].idxmax(), '방향']})" if len(wins) else ""),
-                                unsafe_allow_html=True)
-                    st.caption("손절이 더 자주 나와도 정상입니다 — 이 방식은 '작게 자주 지고, 가끔 크게 이기는' 구조 (11년 기준 맞는 비율 26~50%).")
-                kst = lambda t_: "" if pd.isna(t_) else pd.Timestamp(t_).tz_convert("Asia/Seoul").strftime("%m-%d %H시")
-                show = pd.DataFrame({"거래": [f"{c_} {d_} · {kst(a_)}~{kst(b_) or '지금'}" for c_, d_, a_, b_ in zip(TR["코인"], TR["방향"], TR["시작"], TR["끝"])],
-                                     "결과": [f"{r_} {g_:+.2f}" + (" · 부분익절" if pt_ else "") for r_, g_, pt_ in zip(TR["결과"], TR["손익"], TR["부분익절"])],
-                                     "가격": [f"{a_:,.0f}→{b_:,.0f}" for a_, b_ in zip(TR["진입가"], TR["청산가"])]}).head(15)
-                st.dataframe(show, hide_index=True, width="stretch")
-            # 다음 목표
+            st.caption(f"☁️ 기록 저장: GitHub Gist 연결됨{_when} — 재시작해도 실전 추적·연구실 설정이 유지돼요")
+    else:
+        st.caption("⚠️ 기록 저장 안 됨: Streamlit Cloud가 재시작되면 실전 추적·연구실 설정이 초기화돼요. "
+                   "README의 'GitHub Gist 연결' 순서대로 설정하세요.")
+    macro_f = st.checkbox("🧭 거시 흐름과 반대 방향 신호 제외 (2년 검증: 역방향 진입 평균 −0.43R)", value=True, key="macro_f")
+    auto_def = st.checkbox("🛡 자동 방어 (실전 성과가 나빠진 신호 유형은 리스크 절반 → 계속 나쁘면 자동 중지)",
+                           value=True, key="auto_def")
+    _fam_default = {} if "fams" in st.session_state else {
+        "default": ["돌파", "돌파 후 되돌림", "추세 눌림목", "빗각 지지", "아래꼬리 연속"]
+    }
+    fams = st.multiselect("추천할 신호 유형", ["돌파", "돌파 후 되돌림", "추세 눌림목", "빗각 지지", "아래꼬리 연속", "위치 다이버전스", "신고점 돌파", "추세", "박스 역매매"],
+                          key="fams",
+                          help="v29(5년·2021.10~2026.10, 2021-23 ↔ 2024-26 두 사이클 교차 검증)에서 살아남은 3가지 + 🧪 빗각 지지(v31)·아래꼬리 연속(v32) 시험 운용이 기본이에요. "
+                               "박스 돌파: 15일(90봉) 박스·거래량 2배. 돌파 후 되돌림: 품질 박스 돌파 뒤 경계 재확인. "
+                               "추세 눌림목: 상승 추세 속 눌림 롱·하락 추세 속 반등 숏(위험 ½ 고정 — 5년 검증에서 계좌 효율이 더 좋았음). "
+                               "빗각 지지: 일봉 큰 파동 각도를 꼭짓점에 평행 복사한 선에 닿고 위에서 마감한 롱(200일선 위, 한국 09시) — "
+                               "거래당 성과는 좋았지만 사전 기준을 다 넘지 못해 위험 ¼ 시험 운용. "
+                               "아래꼬리 연속: 일봉 아래꼬리(0.5 일봉 ATR 이상, 위꼬리보다 김)가 2번째 연속으로 마감 + BTC 200일선 위 + 코인 EMA20 위면 09시 롱 — "
+                               "5년 사전 기준을 모두 통과, 새 매매법이라 위험 ¼로 실전 30건 확인. "
+                               "위치 다이버전스는 2021-23 사이클에서 마이너스라 기본에서 뺐어요. "
+                               "신고점 돌파·추세·박스 역매매는 근거가 약해요.", **_fam_default)
+    diag_bull = True   # v32.2: 🧪 빗각 지지 'BTC 대상승일 때만'은 항상 켬(사용자 결정 — 사이드바 체크박스 없앰)
+    if store["lab_cfg"]:
+        st.caption("🧪 연구실 적용 설정: " + cmr.lab_config_text(store["lab_cfg"]))
+        if st.button("연구실 설정 초기화"):
+            cmr.reset_lab_config()
+            store["lab_cfg"], store["force_rescan"] = None, True
+            st.rerun()
+
+tf = "1h" if tf_choice.startswith("1") else "4h"
+# 신호 매매가 메인: '더해서'면 신호 수량은 계좌 전체 기준 그대로, '나눠서'면 포트폴리오 금액을 뺀 나머지 기준
+bal_sig = balance if port_overlay else balance * (1 - port_alloc / 100)
+bal_port = balance * port_alloc / 100        # 추세 포트폴리오에 쓰는 금액
+risk_cfg = cmr.RiskConfig(account_balance=bal_sig, risk_per_trade_pct=risk_pct, max_concurrent_setups=max_n,
+                          max_total_risk_pct=max_total, open_positions=int(open_pos))
+scan_cfg = (top_n, bitget_only, tf, tuple(sorted(fams)), cmr.lab_config_text(store["lab_cfg"] or {}), auto_def, macro_f, diag_bull)
+
+
+# ---------------------------------------------------------------- 전략 연구실 화면
+def render_lab() -> None:
+    st.caption("근거 있는 소수의 후보만 미리 정해두고, 과거의 앞 2/3(개발 구간)에서 비교한 뒤 뒤 1/3(확인 구간)으로 "
+               "한 번 더 확인해요. 모든 기준을 통과한 후보만 실전 추천에 적용할 수 있어요.")
+    b1, b2 = st.columns(2)
+    n_coins = b1.slider("검증할 코인 수", 9, 30, 30, step=3, key="lab_n",
+                        help="거래량 1~30위·31~60위·61~100위에서 3분의 1씩 고르게 뽑아요")
+    period = b2.selectbox("기간", ["1년", "2년"], index=1, key="lab_period")
+    days = {"1년": 365, "2년": 730}[period]
+    est = max(1, round(n_coins * (6 if tf == "4h" else 20) * days / 365 / 60))
+    st.caption(f"{cmr.tf_label(tf)} 기준 · 예상 소요 약 {est}분 이상(데이터 받는 시간 포함) · 화면을 켜둔 채 기다려주세요")
+    if st.button("▶ 연구실 실행", type="primary", **_WIDE):
+        prog = st.progress(0.0, text="과거 데이터 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym}")
+
+        with store["lock"]:
+            cmr.BITGET_ONLY = bitget_only
+            cmr.set_timeframe(tf)
+            buf = io.StringIO()
             try:
-                with open(STATE / ("certainty_flow.json" if (MTF and WAVE and FLOW) else ("certainty_wave.json" if (MTF and WAVE) else ("certainty_mtf.json" if MTF else "certainty.json"))), encoding="utf-8") as _fh:
-                    _ct = json.load(_fh)["table"].get(f"{'maker' if MAKER else 'taker'}|{float(mult)}")
-                g_med, g_low = (_ct["1년"]["med"], max(_ct["1년"]["p10"], 0.0)) if _ct else (0.4, 0.0)
+                with contextlib.redirect_stdout(buf):
+                    store["lab"] = cmr.run_strategy_lab_and_save(n_coins, days, cb)
+                store["lab_error"] = None
             except Exception:
-                g_med, g_low = 0.4, 0.0
-            _e_real = float(equity)                                              # 12-14: 목표 계산은 수익판 가상 잔고가 아니라 △ 설정의 실제 자본으로
-            _dep_m = st.number_input("목표 계산용 매달 입금 (만원)", 0.0, 10_000.0, step=5.0, key="plan_dep", help="실제로 매달 넣을 돈. 위 수익판의 매달 추가 입금(가상 기록용)과 따로")
-            _dep_u = _dep_m * 1e4 / krw
-            MS = SC.milestones(_e_real, krw, _dep_u, g_med, g_low)
-            if MS:
-                now_m = pd.Timestamp.now(tz="Asia/Seoul")
-                fmt_k = lambda x: f"{x / 1e8:g}억" if x >= 1e8 else f"{x / 1e4:,.0f}만"
-                fmt_m = lambda m_: "—" if m_ is None else (now_m + pd.DateOffset(months=int(m_))).strftime("%Y-%m") + f" ({m_}개월)"
-                st.markdown("**△ 다음 목표까지** (매달 입금 포함, 지금 배율의 과거 1년 성적 기준)")
-                st.dataframe(pd.DataFrame({"목표": [fmt_k(r_["목표"]) + "원" for r_ in MS], "보통이면": [fmt_m(r_["중앙"]) for r_ in MS], "나쁜 해가 이어지면": [fmt_m(r_["보수"]) for r_ in MS]}).head(7), hide_index=True, width="stretch")
-                st.caption(f"보통 = 연 {g_med:+.0%}, 나쁜 해 = 연 {g_low:+.0%} (그보다 나쁘면 입금만 쌓임). 과거 성적이라 앞으로를 약속하지 않습니다 — 그래도 큰 목표보다 바로 다음 칸을 보는 게 오래 갑니다.")
-            try:
-                import plan_live as PLv
-                st.markdown("**△ 목표 계획 — 배율별 경우의 수** (지금 자산·매달 입금으로 목표 시점까지 3,000번 다시 돌려 본 결과)")
-                g1, g2 = st.columns(2)
-                _goal = g1.selectbox("목표 금액", ["1억원", "10억원", "50억원"], index=2, key="plan_goal")
-                _year = g2.selectbox("목표 시점 (그해 12월)", [2028, 2029, 2030, 2031, 2032, 2033, 2034], index=4, key="plan_year")
-                _gk = {"1억원": 1e8, "10억원": 1e9, "50억원": 5e9}[_goal]
-                _nowk = pd.Timestamp.now(tz="Asia/Seoul"); _mo = max((int(_year) - _nowk.year) * 12 + 12 - _nowk.month, 1)
-                _ml = sorted(set([2.0, 3.0, 4.0, 6.0] + [float(mult)]))
-                _ye = tuple(k_ for k_ in range(_mo) if (_nowk.month + k_ + 1) % 12 == 0); _tx = tuple(k_ for k_ in _ye if _nowk.year + (_nowk.month + k_ + 1) // 12 - 1 >= 2029)
-                _pl = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table)
-                PT = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
-                P0 = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
-                if hasattr(PLv, "table_floor"):                                   # 실제로 쓰는 낙폭 바닥 규칙 (최대 3 = 지금 · 최대 6 = 검증 통과 뒤)
-                    _pf = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table_floor)
-                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
-                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
-                fk = lambda u_: (f"{u_ * krw / 1e8:,.1f}억" if u_ * krw >= 1e8 else f"{u_ * krw / 1e4:,.0f}만")
-                _dl = f"월 {_dep_m:g}만원"
-                _cur = (f"바닥 {float(st.session_state.get('mmax', 3.0)):g}" if bmode.startswith("자동") else float(mult))
-                _bl = lambda b_: ("▶" if b_ == _cur else "") + ({"바닥 3": "바닥3(지금)", "바닥 5": "바닥5(검증 뒤)", "바닥 6": "바닥6"}.get(b_, b_) if isinstance(b_, str) else f"고정×{b_:g}")
-                st.dataframe(pd.DataFrame({"배율": [_bl(r_["배율"]) for r_ in PT],
-                                           "입금0·그대로": [f"달성 {q_['그대로']['p']:.0%} · {fk(q_['그대로']['med'])}" for q_ in P0],
-                                           f"{_dep_m:g}만·그대로": [f"달성 {r_['그대로']['p']:.0%} · {fk(r_['그대로']['med'])}" for r_ in PT],
-                                           f"{_dep_m:g}만·절반": [f"달성 {r_['절반']['p']:.0%} · {fk(r_['절반']['med'])}" for r_ in PT],
-                                           "안 통함": [fk(r_["없음"]["med"]) for r_ in PT],
-                                           "도중 낙폭": [f"{r_['그대로']['dd']:.0%} ~ {r_['절반']['dd10']:.0%}" for r_ in PT]}), hide_index=True, width="stretch")
-                st.caption(f"실제 자본 {_e_real:,.0f} USDT + {_dl}(≈{_dep_u:,.0f} USDT, 환율 {krw:,.0f}원) · {_mo}달 동안 · 넣을 돈 합계 약 {_dep_m * _mo:,.0f}만원 · 2029년부터 연 이익 중 250만원 넘는 몫 22% 세금 반영 · 금액은 중앙값(절반은 그보다 아래). '바닥' 줄 = 앱이 실제로 쓰는 낙폭 바닥 규칙(달마다 배율 다시 정함), '고정' 줄 = 배율을 안 바꿀 때 · 도중 낙폭은 바닥 줄은 입금 뺀 성과, 고정 줄은 자산 기준이라 서로 비교 못 함. "
-                           "'과거 그대로' = 비트겟 2022-08~ 검증 성적이 계속됨(가장 낙관적), '절반' = 평균 수익이 절반(검증 성적은 보통 실전에서 깎임), '안 통하면' = 우위 없음. "
-                           "낙폭은 월말 기준이라 실제 도중엔 더 깊을 수 있음. 배율을 올리면 목표 확률과 낙폭이 함께 커지고, 안 통하는 세계에서는 더 빨리 잃습니다.")
-            except Exception as e_:
-                st.caption(f"목표 계획 계산 오류: {e_}")
-            st.markdown("""**△ 즐겁게 오래 하는 법**
-- **수익은 주·월 단위로 보기** — 4시간마다 보면 절반은 손실이라 지칩니다. 카드는 할 일만 확인하고, 이 탭은 일요일 저녁에 한 번.
-- **손절 날은 '규칙을 지킨 날'** — 작게 잃는 게 이 방식의 정상 운영이고, 큰 익절은 그걸 버틴 사람에게만 옵니다.
-- **익절이 나오면 일부는 기념으로 현물·저축으로 옮기기** — 수익이 '숫자'가 아니라 '내 것'이 되는 느낌이 오래 하게 만듭니다.
-- **배율은 낙폭을 견딜 만큼만** — 잠을 설치는 배율이면 즐거움이 먼저 사라집니다.""")
-    except Exception as e:
-        st.warning(f"수익판 계산 오류: {e}")
+                store["lab_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+            finally:  # 추천 화면이 쓰는 봉 모드로 되돌림
+                r0 = store["result"]
+                cmr.set_timeframe(r0.get("timeframe", "4h") if r0 else "4h")
+        prog.empty()
 
-render_journal(tab_trade)
-if not errs:
-    render_diag(expanded=False, box=tab_info)
+    if store.get("lab_error"):
+        st.error("연구실 실행 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["lab_error"], language=None)
+    lab = store.get("lab")
+    if not lab:
+        st.info("아직 실행한 결과가 없어요. 코인 수와 기간을 고르고 '▶ 연구실 실행'을 눌러주세요.")
+        return
+
+    st.caption(f"{lab['exchange']} · {cmr.tf_label(lab['timeframe'])} · "
+               f"{pd.Timestamp(lab['start']):%Y-%m-%d} ~ {pd.Timestamp(lab['end']):%Y-%m-%d} · "
+               f"확인 구간 {pd.Timestamp(lab['split_ts']):%Y-%m-%d}~ · 코인 {len(lab['coins'])}개 · "
+               f"시험 후보 {lab['k_tests']}개(우연 확률 기준 {lab['alpha']:.3f} 미만)")
+    b = lab["baseline"]
+    st.markdown(f"**기준 전략 (박스 돌파 · 봉 마감 직후 시장가)** — 개발 {b['dev_n']}건 {(b['dev_avg'] or 0):+.2f}R · "
+                f"확인 {b['hold_n']}건 {(b['hold_avg'] or 0):+.2f}R · 거래량 구간 {b['tiers']}")
+    if not lab["config"]["baseline_ok"]:
+        st.warning("기준 전략이 개발·확인 구간 중 한쪽에서 마이너스예요. 실전 투입은 보류하고 모의로 지켜보는 걸 권해요.")
+    rows = [{"판정": r["verdict"], "후보": r["name"], "종류": r["kind"], "개발 구간": r["dev"], "확인 구간": r["hold"],
+             "거래량 구간": r["tiers"], "통과 시 적용": r["apply"],
+             "미충족 기준": ", ".join(k for k, v in r["checks"].items() if not v) or "-"} for r in lab["rows"]]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, **_WIDE)
+    st.caption("✅ 통과: 모든 기준 충족 → 정상 리스크 · 🧪 시험 운용: 개발·확인 구간 기준은 넘었지만 표본·우연 확률 등 "
+               "일부 미달 → 리스크 ¼로 실전 투입, 실전 30건이 기준선 안이면 자동 승격 · 🟡 보류(표시): 참고만 · ❌ 탈락")
+
+    if lab.get("per_coin_month"):
+        st.caption(cmr.lab_frequency_text(lab, top_n) + " (과거 기준 예상치, 시장 상황에 따라 크게 달라져요)")
+    st.caption("🛡 이 결과의 신호 유형별 성과가 자동 방어 기준선으로 저장됐어요. 실전 추적 성과가 이 기준 아래로 "
+               "떨어지면 추천이 자동으로 감축·중지돼요.")
+    cfg = lab["config"]
+    if any(r["verdict"].startswith(("✅", "🧪")) for r in lab["rows"] if r.get("kind") != "v27 매매법"):
+        st.markdown("**추천 설정:** " + cmr.lab_config_text(cfg))
+        if st.button("✔ 이 설정 적용", **_WIDE):
+            cmr.apply_lab_config(cfg)
+            store["lab_cfg"], store["force_rescan"] = cfg, True
+            add_ = set()   # 신고점 돌파는 자동으로 켜지 않음 (1시간 안 진입이 필요해 수동 운용에 부적합)
+            if add_:
+                st.session_state["pending_fams"] = sorted(set(st.session_state.get("fams", ["돌파"])) | add_)
+            if cfg.get("tsm"):
+                st.session_state["pending_tsm"] = True
+            st.rerun()
+    else:
+        st.info("통과하거나 시험 운용할 후보가 없어요. 지금 설정(박스 돌파 · 봉 마감 직후 시장가)을 그대로 쓰는 게 근거에 맞아요.")
+
+    t1, t3, t2 = st.tabs(["기준 전략 상세", "추세 포트폴리오", "📋 복사용"])
+    with t3:
+        tsm_ = lab.get("tsm")
+        if tsm_:
+            st.caption(f"대상 {len(tsm_['coins'])}개(메이저+BTC)를 일봉으로 매일 점검 · 수수료·슬리피지·롱 펀딩비 차감 후 · "
+                       + ("v28 시장 관문 적용" if tsm_.get("gated") else "BTC 일봉이 없어 관문 없이 계산"))
+            cv = {"추세 포트폴리오(v28)": (1 + tsm_["daily"]).cumprod(), "같은 코인 단순 보유": (1 + tsm_["ew_daily"]).cumprod()}
+            if tsm_.get("old_daily") is not None:
+                cv["관문 없던 방식(v27)"] = (1 + tsm_["old_daily"]).cumprod()
+            st.line_chart(pd.DataFrame(cv))
+            a_, e_ = tsm_["all"], tsm_["ew"]
+            o_ = tsm_.get("old") or {}
+            st.markdown(f"- 추세 포트폴리오(v28): 연 {a_['cagr']:+.0%} · 최대 낙폭 {a_['max_dd']:.0%} · 샤프 {a_['sharpe']:.2f} · "
+                        f"플러스 달 {(a_.get('pos_months') or 0):.0%}\n"
+                        + (f"- 관문 없던 방식(v27): 연 {o_['cagr']:+.0%} · 최대 낙폭 {o_['max_dd']:.0%} · 샤프 {o_['sharpe']:.2f}\n"
+                           if o_.get("cagr") is not None else "")
+                        + f"- 단순 보유: 연 {e_['cagr']:+.0%} · 최대 낙폭 {e_['max_dd']:.0%} · 샤프 {e_['sharpe']:.2f}")
+        else:
+            st.write("추세 포트폴리오는 4시간봉 모드에서 일봉 데이터로 검증해요.")
+    base_tr = lab["trades"]["base"]
+    with t1:
+        st.caption("기준 전략(박스 돌파) 거래를 거래량 구간·방향·진입 시점 변동성으로 나눠 본 결과")
+        for by in ("tier", "direction", "vol"):
+            st.dataframe(cmr.backtest_group_table(base_tr, by), hide_index=True, **_WIDE)
+        st.markdown(cmr.suggest_scan_count(base_tr, {"돌파"}))
+    with t2:
+        st.caption("이 내용을 복사해서 보내주시면 결과를 해석해 드릴게요.")
+        st.code(cmr.lab_report_text(lab), language=None)
+    st.caption("ⓘ 스프레드·펀딩비 필터는 과거 기록이 없어 반영되지 않았어요. 후보를 결과에 맞춰 계속 바꾸면 과거에만 맞는 "
+               "전략이 되기 쉬우니, 적용한 뒤에는 최소 4주 소액·모의로 실제 결과를 확인하세요.")
+
+
+def render_hourly_vol() -> None:
+    st.markdown("#### 🕐 시간대별 변동성")
+    st.caption("1시간봉으로 한국시간 시간대별 평균 변동폭을 재요. 코인·시기마다 변동성 크기가 달라서, 각 봉을 그 코인의 "
+               "직전 1주 평균 변동폭으로 나눈 값(평균 = 1.0)으로 비교해요. 확인·진입하기 좋은 시간을 고르는 참고용이에요.")
+    h1, h2 = st.columns(2)
+    hv_n = h1.slider("분석 코인 수", 5, 20, 10, key="hv_n", help="BTC + 거래량 상위 코인")
+    hv_days = h2.selectbox("기간", [30, 60, 90], index=1, key="hv_days", format_func=lambda d: f"최근 {d}일")
+    if st.button("▶ 시간대 분석", **_WIDE):
+        prog = st.progress(0.0, text="1시간봉 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym}")
+
+        with store["lock"]:
+            cmr.BITGET_ONLY = bitget_only
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["hvol"] = cmr.hourly_volatility_profile(hv_n, hv_days, cb)
+                store["hvol_error"] = None
+            except Exception:
+                store["hvol_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+        prog.empty()
+    if store.get("hvol_error"):
+        st.error("시간대 분석 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["hvol_error"], language=None)
+    hv = store.get("hvol")
+    if not hv:
+        return
+    st.caption(f"코인 {len(hv['coins'])}개 · 최근 {hv['days']}일 · 1시간봉 {hv['bars']:,}개 · 분석 {kst(hv['ran_at'])}")
+    chart = pd.DataFrame({"변동폭 (평균=1)": [hv["profile"][h] for h in range(24)]},
+                         index=[f"{h:02d}시" for h in range(24)])
+    st.bar_chart(chart)
+    st.markdown("\n".join(f"- {x}" for x in cmr.hourly_vol_lines(hv)))
+    st.caption("ⓘ 막대의 시각은 1시간봉이 '시작하는' 한국시간이에요. 예) 01시 막대 = 01:00~02:00. "
+               "4시간봉은 01·05·09·13·17·21시에 마감돼요.")
+
+
+def render_macro_validation() -> None:
+    st.markdown("#### 🧭 거시 방향 검증")
+    st.caption("2년치 일봉으로 매일의 거시 방향 판정을 다시 계산하고, 그 뒤 7일 동안 알트 지수가 실제로 어떻게 "
+               "움직였는지 판정별로 집계해요. 결과는 메인 화면 시장 카드에 '과거 검증' 줄로 표시돼요.")
+    m1, m2 = st.columns(2)
+    mv_n = m1.slider("검증 코인 수", 10, 30, 20, key="mv_n", help="알트 지수·50일선 참여도 계산용")
+    mv_h = m2.selectbox("판정 뒤 관찰 기간", [3, 7, 14], index=1, key="mv_h", format_func=lambda d: f"{d}일")
+    if st.button("▶ 거시 방향 검증", **_WIDE):
+        prog = st.progress(0.0, text="일봉 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym}")
+
+        with store["lock"]:
+            cmr.BITGET_ONLY = bitget_only
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["mval"] = cmr.validate_macro(mv_n, 730, mv_h, cb)
+                store["mval_error"], store["force_rescan"] = None, True  # 메인 카드 문구 갱신
+            except Exception:
+                store["mval_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+        prog.empty()
+    if store.get("mval_error"):
+        st.error("거시 방향 검증 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["mval_error"], language=None)
+    v = store.get("mval") or cmr.load_macro_validation()
+    if not v:
+        return
+    st.caption(f"{v['exchange']} · {v['start']} ~ {v['end']} · 코인 {len(v['coins'])}개 · 판정 뒤 {v['horizon']}일")
+    kr = {"uptrend": "상승 판정", "sideways": "횡보 판정", "downtrend": "하락 판정", "all": "전체 날짜"}
+    st.dataframe(pd.DataFrame([{"판정": kr[r["state"]], "일수": r["days"], "알트 지수 평균": f"{r['alt_mean']:+.1%}",
+                                "알트 오른 비율": f"{r['alt_up']:.0%}", "BTC 평균": f"{r['btc_mean']:+.1%}",
+                                "BTC 오른 비율": f"{r['btc_up']:.0%}"} for r in v["all"]]),
+                 hide_index=True, **_WIDE)
+    st.markdown("\n".join(f"- {x}" for x in cmr.macro_validation_lines(v)))
+    st.caption("ⓘ 과거로 재현할 수 있는 일봉 근거(BTC 일봉·알트 지수·알트/BTC·ETH/BTC·50일선 참여도, 실제 판정의 약 75%)만 "
+               "검증해요. 4시간봉 근거와 도미넌스 기록은 과거 데이터가 없어 제외돼요.")
+
+
+def render_export_perp() -> None:
+    """v29.3: Bitget 선물 캔들 내보내기 (현물로 검증한 매매법을 선물 차트로 재검증)."""
+    x1, x2 = st.columns(2)
+    p_n = x1.slider("코인 수 (거래량 순위)", 30, 100, 100, step=10, key="exp_n")
+    p_days = x2.selectbox("기간", [730, 1095, 1825], index=2, key="exp_days",
+                          format_func=lambda d: f"{d // 365}년" + (" (2022 하락장 포함)" if d >= 1825 else ""))
+    p_mark = st.checkbox("마크 가격 4시간봉 포함 (손절 발동 기준 '최신 가격 vs 마크 가격' 비교용)", value=True, key="exp_mark")
+    _y = p_days / 365
+    st.caption(f"담기는 것: 상위 {p_n}개 + BTC의 Bitget 선물 4시간봉·일봉{' · 마크 가격 4시간봉' if p_mark else ''} (선물 표기 가격 그대로). "
+               f"예상 소요 약 {round(p_n * _y * (0.04 + (0.025 if p_mark else 0)) + 3)}분 · "
+               f"예상 크기 약 {max(2, round(p_n * _y * (0.03 + (0.015 if p_mark else 0)) + 1))}MB")
+    st.caption("⏳ PC에서 받으세요(폰 서버는 해외라 Bitget 응답이 제한될 수 있어요). 도중에 끊겨도 같은 설정으로 다시 누르면 "
+               "12시간 안에 받은 코인은 건너뛰고 이어서 받아요.")
+    if st.button("▶ 선물 데이터 만들기", **_WIDE):
+        prog = st.progress(0.0, text="Bitget 선물 데이터 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym} ({i}/{n})")
+
+        with store["lock"]:
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["export_perp"] = cmr.export_perp_data(p_n, p_days, p_mark, cb)
+                now_ = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+                store["export_perp_name"] = f"research_perp_{p_n}coins_{p_days}d_{now_:%Y%m%d_%H%M}.zip"
+                store["export_perp_error"] = None
+            except Exception:
+                store["export_perp_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+        prog.empty()
+    if store.get("export_perp_error"):
+        st.error("선물 데이터 만들기 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["export_perp_error"], language=None)
+    if store.get("export_perp"):
+        st.download_button(f"⬇ 다운로드 ({len(store['export_perp']) / 1e6:.1f}MB)", data=store["export_perp"],
+                           file_name=store["export_perp_name"], mime="application/zip", **_WIDE)
+        st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요. 압축을 풀 필요 없어요.")
+
+
+def render_export_taker() -> None:
+    """v30.1: Binance 시장가 매수 거래량(CVD) 내보내기 — 매집 검증용."""
+    x1, x2 = st.columns(2)
+    t_n = x1.slider("코인 수 (거래량 순위)", 30, 100, 100, step=10, key="tk_n")
+    t_days = x2.selectbox("기간", [730, 1095, 1825], index=2, key="tk_days",
+                          format_func=lambda d: f"{d // 365}년" + (" (2022 하락장 포함)" if d >= 1825 else ""))
+    m1, m2 = st.columns(2)
+    t_spot = m1.checkbox("현물", value=True, key="tk_spot", help="진짜 매수세(현물로 산 양)를 보는 핵심 자료")
+    t_perp = m2.checkbox("선물", value=True, key="tk_perp", help="레버리지 매수·매도 — 현물과 비교해 '현물이 끄는 상승'인지 보려면 필요")
+    mk = [m for m, on in (("spot", t_spot), ("perp", t_perp)) if on]
+    _y = t_days / 365
+    st.caption(f"담기는 것: 상위 {t_n}개 + BTC의 Binance 4시간봉 + 시장가로 산 수량·체결 건수 (시장마다 zip 1개). "
+               f"예상 소요 약 {round(t_n * _y * 0.012 * len(mk) + 2)}분 · 파일당 약 {max(2, round(t_n * _y * 0.04))}MB "
+               f"(25MB가 넘으면 기간이나 코인 수를 줄여 주세요)")
+    st.caption("⏳ PC에서만 받을 수 있어요(폰 서버는 미국이라 Binance가 막혀 있어요). Binance에 없는 코인은 빠져요. "
+               "도중에 끊겨도 같은 설정으로 다시 누르면 12시간 안에 받은 코인은 건너뛰어요.")
+    if st.button("▶ 시장가 매수 거래량 받기", **_WIDE, disabled=not mk):
+        prog = st.progress(0.0, text="Binance 데이터 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym} ({i}/{n})")
+
+        with store["lock"]:
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["export_taker"] = cmr.export_taker_data(t_n, t_days, tuple(mk), cb)
+                now_ = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+                store["export_taker_stamp"] = f"{t_n}coins_{t_days}d_{now_:%Y%m%d_%H%M}"
+                store["export_taker_error"] = None
+            except cmr.BinanceBlocked as e:
+                store["export_taker_error"] = str(e)
+            except Exception:
+                store["export_taker_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+        prog.empty()
+    if store.get("export_taker_error"):
+        st.error("시장가 매수 거래량 받기 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["export_taker_error"], language=None)
+    for m, data in (store.get("export_taker") or {}).items():
+        nm = "현물" if m == "spot" else "선물"
+        st.download_button(f"⬇ {nm} 다운로드 ({len(data) / 1e6:.1f}MB)", data=data, key=f"dl_taker_{m}",
+                           file_name=f"taker_{m}_{store.get('export_taker_stamp', '')}.zip",
+                           mime="application/zip", **_WIDE)
+    if store.get("export_taker"):
+        st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요(현물·선물 둘 다). 압축을 풀 필요 없어요.")
+
+
+def render_export() -> None:
+    st.markdown("#### 📦 연구용 데이터 내보내기")
+    st.caption("거래소 API로 과거 데이터를 받아 파일 하나(zip)로 저장해요. 이 파일을 Claude와의 대화에 올리면 "
+               "Claude가 직접 수십 가지 변형을 돌려 정밀 검증할 수 있어요.")
+    ex_mode = st.radio("내보낼 데이터", ["4시간봉·일봉 (기본, 최대 5년)", "1시간봉 전용 (최대 2년)", "Bitget 선물 캔들 (현물 비교용)",
+                                     "시장가 매수 거래량 (Binance · 매집 검증용)"],
+                       horizontal=True, key="ex_mode",
+                       help="1시간봉 전용: 1시간봉 매매법을 찾는 연구용. 1시간봉과 일봉(거시 흐름 계산용)만 담아요\n\n"
+                            "Bitget 선물 캔들: v29.4부터 앱은 선물 차트로 분석해요. 선물 차트로 매매법을 다시 검증할 때 쓰는 자료예요\n\n"
+                            "시장가 매수 거래량: 시장가로 산 양과 판 양을 따로 담아요. 캔들 거래량으로는 알 수 없는 '누가 사고 있나(매집)'를 검증하는 자료예요")
+    if ex_mode.startswith("Bitget 선물"):
+        render_export_perp()
+        return
+    if ex_mode.startswith("시장가 매수"):
+        render_export_taker()
+        return
+    only_1h = ex_mode.startswith("1시간봉")
+    x1, x2 = st.columns(2)
+    ex_n = x1.slider("코인 수 (거래량 순위)", 30, 100, 60 if only_1h else 100, step=10, key="ex_n1" if only_1h else "ex_n",
+                     help="61~100위까지 넣어야 스캔 범위 판단이 가능해요")
+    if only_1h:
+        ex_days = x2.selectbox("기간", [365, 730], index=1, key="ex_days1", format_func=lambda d: f"{d // 365}년")
+        ex_1h = False
+    else:
+        ex_days = x2.selectbox("기간", [365, 730, 1095, 1825], index=1, key="ex_days",
+                               format_func=lambda d: f"{d // 365}년" + (" (2022 하락장 포함)" if d >= 1825 else ""))
+        ex_1h = st.checkbox("1시간봉 포함 (상위 30개·1년, 파일이 커지고 시간이 더 걸려요)", value=False, key="ex_1h")
+    if only_1h:
+        st.caption(f"1시간봉 {ex_n}개 코인 · {ex_days // 365}년 + 일봉 · 예상 소요 {max(5, round(ex_n * 0.35 * ex_days / 365))}분 이상 · "
+                   f"예상 크기 약 {max(2, round(ex_n * 0.17 * ex_days / 365 + 1))}MB (30MB가 넘으면 코인 수를 줄여 주세요)")
+    else:
+        st.caption("함께 담기는 것: 경제 일정, 상위 30개 코인의 펀딩비·미결제약정 기록, 코인베이스 프리미엄 계산용 BTC·ETH 1시간봉(최대 2년)")
+        _yrs_full, _yrs_more = min(ex_days, 730) / 730, max(0, ex_days - 730) / 730
+        st.caption(f"예상 소요 {max(5, round(ex_n * (0.12 * _yrs_full + 0.08 * _yrs_more) + 5 + (6 if ex_1h else 0)))}분 이상 · "
+                   f"예상 크기 약 {max(2, round(ex_n * (0.11 * _yrs_full + 0.06 * _yrs_more) + 2 + (5 if ex_1h else 0)))}MB")
+    if ex_days > 730:
+        st.caption("⏳ 3·5년은 오래 걸려요. 도중에 화면이 꺼져 끊겨도 같은 설정으로 다시 누르면, 12시간 안에 받아 둔 코인은 "
+                   "건너뛰고 이어서 받아요. 오래된 코인만 5년치가 있고, 최근 상장 코인은 상장일부터 들어가요. "
+                   "1시간봉은 이미 받은 2년 파일에 있으니 빼는 게 좋아요(업로드 크기).")
+    if st.button("▶ 데이터 만들기", **_WIDE):
+        prog = st.progress(0.0, text="데이터 받는 중...")
+
+        def cb(i: int, n: int, sym: str) -> None:
+            prog.progress(min(i / max(n, 1), 1.0), text=f"{sym} ({i}/{n})")
+
+        with store["lock"]:
+            cmr.BITGET_ONLY = bitget_only
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["export"] = cmr.export_research_data(ex_n, ex_days, ex_1h, cb, only_1h=only_1h)
+                now_ = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+                store["export_name"] = (f"research_data_{'1h_' if only_1h else ''}{ex_n}coins_{ex_days}d_{now_:%Y%m%d_%H%M}.zip")
+                store["export_error"] = None
+            except Exception:
+                store["export_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+        prog.empty()
+    if store.get("export_error"):
+        st.error("데이터 만들기 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["export_error"], language=None)
+    if store.get("export"):
+        st.download_button(f"⬇ 다운로드 ({len(store['export']) / 1e6:.1f}MB)", data=store["export"],
+                           file_name=store["export_name"], mime="application/zip", **_WIDE)
+        st.caption("받은 zip 파일을 그대로 Claude 대화창에 올려주세요. 압축을 풀 필요 없어요.")
+
+
+page = st.radio("화면", ["📅 오늘의 투자", "📋 추천", "🧪 전략 연구실"], horizontal=True, key="page",
+                label_visibility="collapsed")
+if page.endswith("전략 연구실"):
+    render_lab()
+    st.divider()
+    render_export()
+    st.divider()
+    render_macro_validation()
+    st.divider()
+    render_hourly_vol()
+    st.stop()
+
+
+def _cloud_after_scan() -> None:
+    try:
+        cmr.cloud_sync(force=True)
+    except Exception:
+        pass
+
+
+def _scan_worker(job: dict, cfg: dict) -> None:
+    """v32.8: 전체 스캔을 서버 쪽 별도 작업으로 실행 → 폰 화면을 끄거나 다른 앱으로 가도(접속이 끊겨도) 분석이 계속됨.
+    화면(접속)은 진행 상황만 읽어서 보여주고, 다시 열면 이어서 보거나 끝난 결과를 바로 보여줌."""
+    try:
+        with store["lock"]:
+            r = store["result"]
+            # 다른 접속이 이미 이번 봉 기준으로 스캔했다면 그 결과를 재사용
+            if not job["force"] and r is not None and not cmr.needs_full_rescan(r.get("asof_utc"), r.get("timeframe")):
+                return
+            cmr.TOP_N_BY_VOLUME = cfg["top_n"]
+            cmr.BITGET_ONLY = cfg["bitget_only"]
+            cmr.ENABLED_FAMILIES = set(cfg["fams"])
+            cmr.DIAG_BULL_ONLY = bool(cfg["diag_bull"])
+            cmr.AUTO_DEFENSE = cfg["auto_def"]
+            cmr.MACRO_FILTER = cfg["macro_f"]
+            cmr.set_timeframe(cfg["tf"])
+
+            def cb(i: int, n: int, sym: str) -> None:   # 화면 함수(st.*)는 쓰지 않음 — 진행 상황만 기록
+                job.update(done=i, total=n, cur=sym)
+
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    res_ = cmr.run_analysis(cfg["risk_cfg"], cb)
+                store.update(result=res_, log=buf.getvalue(), error=None, scan_cfg=cfg["scan_cfg"], live_at=cmr.utc_now())
+            except Exception:
+                store["error"] = traceback.format_exc()
+                store["log"] = buf.getvalue()
+            _cloud_after_scan()   # 실전 추적이 갱신됐으니 바로 클라우드에 저장
+    except Exception:
+        store["error"] = traceback.format_exc()
+    finally:
+        job["running"] = False
+        job["ended"] = time.time()
+
+
+def start_scan(force: bool) -> dict:
+    """진행 중인 스캔이 있으면 그것을 돌려주고, 없으면 서버 쪽에서 새로 시작."""
+    lock = store.setdefault("scan_job_lock", threading.Lock())
+    with lock:
+        job = store.get("scan_job") or {}
+        if job.get("running"):
+            return job
+        job = {"running": True, "force": force, "done": 0, "total": 0, "cur": "", "started": time.time()}
+        store["scan_job"] = job
+    cfg = dict(top_n=top_n, bitget_only=bitget_only, fams=tuple(fams), diag_bull=diag_bull, auto_def=auto_def,
+               macro_f=macro_f, tf=tf, risk_cfg=risk_cfg, scan_cfg=scan_cfg)
+    threading.Thread(target=_scan_worker, args=(job, cfg), daemon=True).start()
+    return job
+
+
+def wait_scan(job: dict) -> None:
+    """진행 막대만 보여주며 기다림. 이 화면이 닫혀도(폰 화면 꺼짐·다른 앱) 분석은 서버에서 끝까지 진행됨."""
+    prog = st.progress(0.0, text="분석 준비 중...")
+    while job.get("running"):
+        n, i = job.get("total") or 0, job.get("done") or 0
+        prog.progress(min(i / max(n, 1), 1.0),
+                      text=f"분석 중 {i}/{n}  {job.get('cur', '')} · 화면을 꺼도 서버에서 계속 분석해요")
+        time.sleep(0.5)
+    prog.empty()
+
+
+top_l, top_r = st.columns([3, 2])
+refresh = top_r.button("🔄 새로 분석", type="primary", **_WIDE)
+_job = store.get("scan_job") or {}
+if _job.get("running"):            # 다른 기기·이전 화면에서 시작한 분석이 진행 중이면 이어서 보여줌
+    wait_scan(_job)
+else:
+    cur = store["result"]
+    forced = refresh or store.get("force_rescan", False)
+    if forced or cur is None or cmr.needs_full_rescan(cur.get("asof_utc"), cur.get("timeframe")):
+        store["force_rescan"] = False
+        wait_scan(start_scan(force=forced))
+if store["result"] is not None:
+    st.session_state["shown_asof"] = store["result"].get("asof_utc")
+
+res = store["result"]
+if store["error"]:
+    st.error("분석 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+    st.code(store["error"], language=None)
+if res is None:
+    st.stop()
+res_tf = res.get("timeframe", "4h")
+top_l.caption(f"전체 분석 {kst(res['asof_utc'])} · 다음 신호 갱신 {kst(cmr.next_candle_close(res_tf))} "
+              f"({cmr.tf_label(res_tf)} 마감)")
+if store["scan_cfg"] != scan_cfg:
+    st.info("설정(스캔 코인 수·봉 모드 등)이 바뀌었어요. '🔄 새로 분석'을 누르면 반영됩니다.")
+if res_tf == "1h":
+    st.caption("⚠️ 1시간봉은 비교용이에요. 신호가 잦은 대신 가짜 신호와 수수료 비중이 커집니다.")
+
+# ---------------------------------------------------------------- 시장 국면
+regime = res["regime"]
+macro_hours = regime.snapshot.get("macro_span_hours", 0.0)
+# v35.4: 거시는 한 줄 요약(추천 규칙·흐름·BTC 보유·출렁임·이벤트)만 보이고, 나머지는 '자세히'에 모음
+_ev_top = cmr.active_event()
+st.markdown(L.macro_strip_html(res, regime, cmr.event_text(_ev_top) if _ev_top else ""), unsafe_allow_html=True)
+with st.expander("🧭 거시 자세히 보기"):
+    _t1, _t2, _t3, _t4 = st.tabs(["방향·규칙", "흐름 차트", "세부 근거", "⛏ 온체인 바닥선"])
+    with _t1:
+        st.markdown(L.direction_html(res.get("direction") or {}, res.get("macro_filter")), unsafe_allow_html=True)
+    with _t2:
+        _flow_html = L.flow_summary_html(regime)
+        if _flow_html:
+            f_ = regime.flow
+            _idx = pd.to_datetime(f_["date"])
+            st.markdown(_flow_html, unsafe_allow_html=True)
+            st.line_chart(pd.DataFrame({"일봉 흐름 점수": f_["score"], "상승 기준 +0.25": 0.25, "하락 기준 −0.25": -0.25},
+                                       index=_idx), height=170)
+            cols_ = {"BTC": f_["btc"]}
+            if f_.get("alt"):
+                cols_["알트 지수"] = f_["alt"]
+            st.caption("BTC·알트 지수(기간 시작 = 100) — 알트가 위로 벌어지면 알트 강세")
+            st.line_chart(pd.DataFrame(cols_, index=_idx), height=180)
+            st.caption("50일선 위 코인 비율(%) — 50% 위면 참여 넓음")
+            st.bar_chart(pd.DataFrame({"50일선 위 코인 %": f_["b50pct"]}, index=_idx), height=140)
+        else:
+            st.write("흐름 기록을 아직 계산하지 못했어요.")
+    with _t3:
+        st.markdown(L.regime_html(regime, macro_hours, res.get("macro_filter"), compact=True), unsafe_allow_html=True)
+        if "btc_d" not in regime.snapshot:
+            st.caption("ⓘ 이번엔 도미넌스 자료를 못 받아 나머지 근거로 판단했어요.")
+        st.markdown(L.regime_detail_html(regime), unsafe_allow_html=True)
+    with _t4:   # v35.6 온체인 바닥선(실현가격) — 표시용, 선물 추천 규칙에는 안 씀
+        try:
+            _ztr = [t for t in cmr.load_tracks() if t.get("onchain_mv") is not None and t["onchain_mv"] < 1]
+            _zs = {"long": cmr._track_part([t for t in _ztr if t["direction"] == "long"]),
+                   "short": cmr._track_part([t for t in _ztr if t["direction"] == "short"])} if _ztr else None
+            st.markdown(L.onchain_html(res.get("onchain") or {}, _zs), unsafe_allow_html=True)
+        except Exception as _e:
+            st.caption(f"온체인 표시 실패: {_e}")
+
+# ---------------------------------------------------------------- 서킷브레이커
+breaker = cmr.circuit_breaker_triggered(risk_cfg)
+if breaker:   # v35.9: 신규 진입 카드만 숨김 — 보유 포지션 관리표·기록·매매 결과 입력은 계속 보여야 손절·기한을 놓치지 않음
+    st.error(f"🛑 {breaker}\n\n손실 만회 목적의 추가 진입이 계좌를 가장 크게 망가뜨립니다. 오늘은 새 진입을 쉬세요. "
+             "(아래 보유 포지션 관리는 계속 확인하세요)")
+
+
+# ---------------------------------------------------------------- 추천 (가격만 자동 갱신)
+def live_refresh_if_due() -> None:
+    r = store["result"]
+    if not r or not (r.get("all_setups") or (r.get("filter_stats") or {}).get("watchlist")):
+        return
+    last = store.get("live_at")
+    if last is not None and (cmr.utc_now() - last).total_seconds() < live_sec:
+        return
+    if not store["lock"].acquire(blocking=False):  # 전체 스캔 중이면 이번 갱신은 건너뜀
+        return
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmr.refresh_live_status(r["all_setups"])
+            wl = (r.get("filter_stats") or {}).get("watchlist") or []
+            if wl:
+                cmr.refresh_watch_prices(wl[:30])
+        store["live_at"], store["live_log"] = cmr.utc_now(), buf.getvalue()
+    except Exception:
+        store["live_log"] = traceback.format_exc()
+    finally:
+        store["lock"].release()
+
+
+def render(items: list, slots: int = 10 ** 6) -> None:
+    if breaker:   # v35.9: 손실 한도 — 새 진입 카드 숨김
+        if items:
+            st.caption(f"🛑 손실 한도라 새 진입 카드 {len(items)}개를 숨겼어요.")
+        return
+    ev = cmr.active_event()
+    drift_ = (store.get("result") or {}).get("event_drift")   # v32.3 FOMC 선반영 참고(표시만)
+    for k, s in enumerate(items):
+        mult = getattr(s, "risk_mult", 1.0) or 1.0  # 자동 방어 '주의'면 0.5
+        s.event_note = cmr.event_text(ev) if ev else ""
+        s.drift_note = cmr.fomc_card_note(drift_, s)
+        if ev:
+            mult *= cmr.EVENT_RISK_MULT
+        rc = dataclasses.replace(risk_cfg, risk_per_trade_pct=risk_pct * mult)
+        # v30.2: 시장가 신호는 지금 가격 기준으로 수량 계산(신호 뒤 가격이 움직였으면 손절까지 거리가 달라짐)
+        px_ = L.market_price(s)
+        sizing = cmr.apply_liquidity_cap(cmr.calculate_position_size(px_, s.sl, rc), getattr(s, "vol24h", None))
+        st.markdown(L.card_html(s, sizing, risk_pct * mult, over_limit=k >= slots), unsafe_allow_html=True)
+        with st.expander("📋 주문 메모 (복사)"):
+            st.code(L.order_memo(s, sizing, L.leverage_guide(px_, s.sl)), language=None)
+
+
+def _needs_page_reload() -> bool:
+    """화면을 켜둔 채로 ① 새 봉이 마감됐거나 ② 다른 기기·작업이 새 분석을 끝냈거나 ③ 분석이 진행 중이면 화면 전체를 다시 그림."""
+    r0 = store["result"]
+    if (store.get("scan_job") or {}).get("running"):
+        return True
+    if r0 is None or store["error"]:
+        return False
+    return (cmr.needs_full_rescan(r0.get("asof_utc"), r0.get("timeframe"))
+            or st.session_state.get("shown_asof") != r0.get("asof_utc"))
+
+
+def recommendations() -> None:
+    # 화면을 켜둔 채 봉이 마감되면(자동 갱신 중 감지) 전체 재분석을 위해 앱 전체를 다시 실행
+    if fragment is not None and _needs_page_reload():
+        st.rerun()
+    live_refresh_if_due()
+    r = store["result"]
+    fs_ = r.get("filter_stats") or {}
+    if fs_.get("perp_source") == "none":
+        st.warning("⚠️ Bitget 선물 목록을 받지 못해 선물 거래 가능 여부를 확인하지 못했어요. 이번 추천·돌파 임박 코인은 "
+                   "Bitget에 있는지 직접 확인하세요. 다음 분석 때 자동으로 다시 시도해요.")
+    elif fs_.get("perp_source") == "cache":
+        st.caption("ⓘ Bitget 선물 목록 조회가 일시적으로 실패해 최근 저장본(7일 이내)으로 걸렀어요.")
+    _ud = fs_.get("universe_diag") or {}
+    if fs_.get("universe") and fs_["universe"] < 0.8 * top_n:
+        st.warning(f"⚠️ 스캔한 코인이 설정({top_n}개)보다 적은 {fs_['universe']}개예요. 거래소 응답: {_ud.get('거래량 목록', '확인 불가')}. "
+                   "실패한 거래소가 있으면 서버 위치 때문에 막힌 거예요(Streamlit Cloud는 해외 서버). 추천이 PC와 다를 수 있어요.")
+    elif "현물 목록 부족" in str(_ud.get("순위 기준", "")):
+        st.caption("ⓘ 이 서버에선 거래소 현물 목록이 지역 제한으로 비어 있어서 Bitget 선물 거래대금 순위로 코인을 골랐어요. "
+                   "분석 차트(Bitget 선물)·매매법·설정은 PC와 같고, 코인 순위만 조금 다를 수 있어요.")
+    # v35.4: 거시 필터·출렁임·이벤트는 맨 위 한 줄 요약(🧭)에 있으므로 여기서는 반복하지 않음
+    _dt = cmr.fomc_drift_text(r.get("event_drift"))
+    if _dt:
+        st.caption(_dt)
+    paused = [s for s in r["all_setups"] if getattr(s, "health", "") == "paused"]
+    active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        setups = cmr.cap_correlated_exposure(active_all, risk_cfg) if active_all else []
+    for fam_, h_ in (r.get("health") or {}).items():
+        if h_.get("state") == "paused":
+            st.error(f"⏸ 자동 중지: '{fam_}' 신호 — {h_['reason']}. 성과가 회복되면 자동으로 다시 추천돼요.")
+        elif h_.get("state") == "caution":
+            st.warning(f"🛡 자동 방어: '{fam_}' 신호 — {h_['reason']}.")
+    dead = [s for s in setups if s.live_status in ("invalid", "missed")]
+    alive = [s for s in setups if s.live_status not in ("invalid", "missed")]
+    # v30.2: 시장가 신호는 가격이 멀어져도 '대기(지정가)' 탭으로 보내지 않음 — 지정가 대기는 검증에서 더 나빴음
+    _wait = lambda s: s.live_status == "chase" and L.entry_label(s) != "진입(시장가)"
+    ready = sorted([s for s in alive if not _wait(s)], key=L.sort_key, reverse=True)
+    waiting = sorted([s for s in alive if _wait(s)], key=L.sort_key, reverse=True)
+    slots = cmr.available_slots(risk_cfg)
+
+    if store.get("live_at") is not None:
+        st.caption(f"💹 가격 갱신 {kst(store['live_at'])} · {live_sec}초마다 자동")
+    if slots == 0:
+        st.warning(f"총 리스크 상한 {max_total:g}%에 도달했어요 (보유 {int(open_pos)}개 × {risk_pct:g}%). "
+                   "새 진입은 기존 포지션이 정리된 뒤에 검토하세요.")
+    else:
+        st.caption(f"🎯 새로 잡을 수 있는 포지션 {slots}개 (총 리스크 상한 {max_total:g}%, 보유 {int(open_pos)}개)")
+
+    if not alive:
+        rare = " 돌파 신호는 원래 드물어서 비어 있는 날이 많아요. 아래 '돌파 임박 관찰'에서 곧 신호가 날 수 있는 코인을 확인하세요." \
+            if set(fams) == {"돌파"} else ""
+        st.info("**지금은 조건에 맞는 코인이 없어요.**\n\n"
+                "켜둔 신호 유형에서 손익비·상위추세·스프레드 조건을 모두 통과한 코인이 없다는 뜻입니다."
+                f"{rare} 억지로 진입하지 않는 것도 전략이에요.")
+    else:
+        tab1, tab2 = st.tabs([f"✅ 진입 검토 ({len(ready)})", f"⏳ 대기 ({len(waiting)})"])
+        with tab1:
+            st.caption("현재가가 진입가 근처인 코인. 우선순위 순이고, 리스크 한도 안의 코인만 진입 대상이에요.")
+            if ready:
+                render(ready, slots)
+            else:
+                st.write("지금 진입가 근처인 코인은 없어요. '대기' 탭의 지정가를 확인하세요.")
+        with tab2:
+            st.caption("아직 되돌림 전이라 지금 들어가면 추격인 코인. 지정가만 걸어두고, "
+                       "체결될 때 리스크 한도가 남아 있는지 확인하세요.")
+            if waiting:
+                render(waiting)
+            else:
+                st.write("대기 중인 코인이 없어요.")
+    if dead:
+        with st.expander(f"❌ 무효·놓침 ({len(dead)}) — 다음 봉 마감 때 목록에서 정리돼요"):
+            for s in dead:
+                st.markdown(L.dead_line(s), unsafe_allow_html=True)
+    if paused:
+        with st.expander(f"⏸ 자동 중지된 신호 ({len(paused)}) — 참고용, 진입 대상 아님"):
+            st.caption("최근 실전 성과가 기준 아래로 떨어진 유형이에요. 결과는 계속 추적하고, 회복되면 자동으로 다시 추천돼요.")
+            for s in paused:
+                st.markdown(L.paused_line(s), unsafe_allow_html=True)
+    skipped_ = r.get("vol_skipped") or []                # v32.9 흔들림 상위 1/3 눌림목 건너뛰기
+    if skipped_:
+        with st.expander(f"⏭ 건너뛴 눌림목 ({len(skipped_)}) — 흔들림 상위 1/3, 진입 대상 아님"):
+            st.caption("흔들림 상위 1/3 눌림목은 5년 자료에서 −0.07R(나머지 +0.30R) → 건너뜀. 결과는 따로 기록해요.")
+            for s in skipped_:
+                st.markdown(L.skip_line(s), unsafe_allow_html=True)
+    mblk_ = r.get("macro_blocked") or []                 # v35.5 거시 필터로 막힌 신호(진입 대상 아님, 결과만 기록)
+    if mblk_:
+        _b50 = ((r.get("macro_filter") or {}).get("btc50") or {}).get("up")
+        with st.expander(f"🚧 거시 필터로 쉬는 신호 ({len(mblk_)}) — 진입 대상 아님, 결과만 기록"):
+            st.caption("일봉 흐름과 반대 방향이라 이번엔 추천하지 않은 신호예요. '들어갔다면' 결과를 따로 기록해 필터가 맞는지 확인해요."
+                       + (f" 지금 BTC 일봉은 50일선 {'위' if _b50 else '아래'}." if _b50 is not None else ""))
+            for s in mblk_:
+                st.markdown(L.paused_line(s), unsafe_allow_html=True)
+    shadow_ = r.get("shadow_new") or []                  # v33 👻 그림자 기록(스프링 · 20/50 재교차)
+    if shadow_:
+        with st.expander(f"👻 그림자 기록 신호 ({len(shadow_)}) — 스프링 · 20/50 재교차, 진입 대상 아님"):
+            st.caption("추천 규칙에 넣지 않은 매매법의 실전 확인용 기록이에요. 돈은 걸지 마세요.")
+            for s in shadow_[:40]:
+                st.markdown(L.shadow_line(s), unsafe_allow_html=True)
+    watch = (r.get("filter_stats") or {}).get("watchlist") or []
+    if watch:
+        with st.expander(f"👀 돌파 임박 관찰 ({len(watch)}) — 아직 진입 신호 아님", expanded=not alive):
+            st.caption("유효한 박스의 경계에 1 ATR 이내로 붙은 코인이에요. 봉이 거래량과 함께 경계 밖에서 마감하면 "
+                       "위 추천 목록으로 올라와요. 미리 알림을 걸어두고 기다리세요.")
+            for w in watch[:15]:
+                st.markdown(L.watch_line(w), unsafe_allow_html=True)
+
+
+def get_portfolio():
+    """오늘의 추세 포트폴리오 (하루에 한 번 계산해서 저장). 꺼져 있으면 None."""
+    if not tsm_on:
+        return None
+    day_key = (str(cmr.current_candle_start("1d")), port_n, round(bal_port, 2), cmr.TSM_TRIAL, port_gross)
+    if store.get("port_key") != day_key:
+        with st.spinner("일봉으로 포트폴리오 계산 중..."):
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    store["port"] = cmr.build_daily_portfolio(port_n, bal_port, port_gross)
+                store["port_key"], store["port_error"] = day_key, None
+                if cmr.record_portfolio(store["port"]):          # 날짜당 한 번: '앱 지시대로 했다면' 실전 추적용
+                    cmr.cloud_sync()                                # (1분 간격 제한 — 못 올리면 다음 화면 갱신 때 올림)
+            except Exception:
+                store["port_error"] = traceback.format_exc() + "\n" + buf.getvalue()
+    return None if store.get("port_error") else store.get("port")
+
+
+def render_portfolio_section() -> None:
+    st.markdown("#### ② 추세 포트폴리오 조정")
+    if not tsm_on:
+        st.info("추세 포트폴리오는 꺼져 있어요. 전략 연구실에서 통과하면 자동으로 켜지고, 설정에서 직접 켤 수도 있어요.")
+        return
+    if not (store["lab_cfg"] or {}).get("tsm"):
+        st.caption("⚠️ 연구실 검증을 통과하지 않은 상태에서 켠 거예요. 참고용으로 보세요.")
+    get_portfolio()
+    if store.get("port_error"):
+        st.error("포트폴리오 계산 중 오류가 발생했어요. 아래 내용을 그대로 복사해서 알려주세요.")
+        st.code(store["port_error"], language=None)
+        return
+    pf = store.get("port")
+    if not pf:
+        return
+    st.markdown(L.portfolio_gate_html(pf, cmr.tsm_gate_text(pf["gate"])), unsafe_allow_html=True)
+    act = [r for r in pf["rows"] if r["status"] != "유지"]
+    keep = [r for r in pf["rows"] if r["status"] == "유지"]
+    dl = kst(pf["deadline"]) if pf.get("deadline") is not None else "21시"
+    st.caption(f"기준 일봉 {pd.Timestamp(pf['date']):%m-%d} · 대상 {pf['coins']}개 중 보유 {pf['n_hold']}개 · "
+               f"비중 합계 {pf['gross']:.0%} / 상한 {pf.get('gross_cap', 1.0):.0%} "
+               f"(포트폴리오 금액 = 계좌의 {port_alloc}% = {bal_port:,.0f} USDT 기준) · ⏰ 조정 마감 {dl}")
+    if pf.get("trial"):
+        st.caption("🧪 시험 운용 중이라 비중을 ¼로 계산했어요. 다음 연구실에서 통과하면 정상 비중으로 바뀌어요.")
+    if act:
+        for r in act:
+            st.markdown(L.portfolio_line(r), unsafe_allow_html=True)
+    elif pf["n_hold"]:
+        st.write("오늘은 조정할 포지션이 없어요. 보유 중인 코인을 그대로 두세요.")
+    else:
+        st.write("보유할 코인이 없어요. 포트폴리오 배분은 현금(USDT)으로 두세요.")
+    if keep:
+        with st.expander(f"⚪ 그대로 유지 ({len(keep)})"):
+            for r in keep:
+                st.markdown(L.portfolio_line(r), unsafe_allow_html=True)
+    with st.expander("🧾 포트폴리오 주문 방법"):
+        st.markdown(L.portfolio_exec_rules(pf.get("gross_cap", 1.0), dl))
+    trk = cmr.portfolio_tracking()
+    with st.expander("📒 포트폴리오 실전 추적 (앱 지시대로 했다면)", expanded=False):
+        if not trk:
+            st.write("기록이 이틀 이상 쌓이면 '매일 앱 목록대로 조정했다면'의 성과가 여기 나와요. 앱을 하루 한 번(09시 이후) 열면 자동 기록돼요.")
+        else:
+            st.line_chart(trk["curve"].rename("앱대로 했다면(시작=1)"))
+            st.markdown(f"- {trk['start']} ~ {trk['end']} ({trk['days']}일, 기록 {trk['records']}일·빠진 날 {trk['missing']}일) · "
+                        f"누적 **{trk['total']:+.1%}** · 최대 낙폭 {trk['max_dd']:.1%} · 관문 켜진 날 {trk['gate_days']}일 · 조정 {trk['rebalances']}회\n"
+                        f"- 비교 기준(2.5년 검증): 보유한 날 약 31% · 플러스 달 29% · 쉬는 달 29% · 최악의 달 −8% — 수익이 몇 달에 몰려요")
+        st.caption("ⓘ 규칙은 실전 기록 90일(관문 켜진 날 30일 이상)이 쌓이기 전에는 바꾸지 마세요. 짧은 기간 성과로 규칙을 바꾸면 "
+                   "과거에만 맞는 규칙이 되기 쉬워요. 기록은 Gist에 함께 저장돼요.")
+    st.caption("ⓘ 보유 조건: 시장 관문 켜짐 + 코인 종가가 50일선 위 + 30일 수익률 플러스. 하나라도 깨지면 다음 날 09시에 '정리'로 올라와요. "
+               "포트폴리오 비중은 신호 매매의 리스크 한도와 별개라, 둘을 합친 전체 노출을 함께 확인하세요.")
+
+
+def render_simulator() -> None:
+    with st.expander("📈 성장 시뮬레이터 — 지금 페이스면 몇 년 뒤 얼마일까"):
+        R_, src = cmr.simulation_source(cmr.load_tracks(), cmr.load_lab_reference())
+        ref_ = cmr.load_lab_reference() or {}
+        pcm = (ref_.get("per_coin_month") or {}).get("immediate" if cmr.BREAKOUT_ENTRY == "immediate" else "base")
+        default_tpy = int(round(pcm * top_n * 12)) if pcm else 150
+        g1, g2 = st.columns(2)
+        dep = g1.number_input("월 추가 입금 (USDT)", min_value=0.0, value=0.0, step=50.0, key="sim_dep")
+        until = g2.selectbox("기간", ["2030년 말", "2032년 말"], index=1, key="sim_until")
+        g3, g4 = st.columns(2)
+        tpy = g3.number_input("연간 거래 수", min_value=10, max_value=1000, value=max(10, default_tpy), step=10, key="sim_tpy",
+                              help="기본값은 연구실 결과의 예상 빈도 × 스캔 코인 수. 1일 1거래면 365")
+        rk = g4.number_input("거래당 리스크 (%)", min_value=0.1, max_value=5.0, value=float(risk_pct), step=0.1, key="sim_rk")
+        st.caption(f"거래 결과 출처: {src}")
+        if st.button("▶ 시뮬레이션", **_WIDE):
+            end = pd.Timestamp("2030-12-31" if until.startswith("2030") else "2032-12-31")
+            years = max((end - pd.Timestamp.now()) / pd.Timedelta("365.25D"), 0.25)
+            with st.spinner("계산 중..."):
+                store["sim"] = {"out": cmr.growth_projection(R_, tpy, rk, years, balance, dep), "years": years,
+                                "until": until, "tpy": tpy, "rk": rk, "dep": dep, "src": src}
+        sim = store.get("sim")
+        if not sim:
+            return
+        o = sim["out"]
+        yrs = [f"{y:.2f}년 후" if y != int(y) else f"{int(y)}년 후" for y in o["year"]]
+        st.dataframe(pd.DataFrame({"시점": yrs, "하위 10%": [f"${x:,.0f}" for x in o["p10"]],
+                                   "중앙값": [f"${x:,.0f}" for x in o["p50"]], "상위 10%": [f"${x:,.0f}" for x in o["p90"]]}),
+                     hide_index=True, **_WIDE)
+        st.markdown(f"- {sim['until']}까지 거래 {o['n_trades']:,}건 · 입금 총액 ${o['deposited']:,.0f}\n"
+                    f"- 목표(500억 원 ≈ ${cmr.GOAL_USD / 1e6:.1f}M) 도달 확률 **{o['hit']:.1%}** · "
+                    f"한때 고점 대비 90% 이상 잃을 확률 **{o['ruin']:.1%}**")
+        st.caption("ⓘ 거래 결과를 실제 분포에서 다시 뽑아 2,000번 시뮬레이션해요. 계좌가 5만 달러를 넘으면 알트코인 체결 한계로 "
+                   "거래당 성과가 조금씩 줄어드는 것까지 반영했어요. 과거·최근 성과가 앞으로도 이어진다는 가정이라 참고용이에요.")
+
+
+def get_phase():
+    """오늘의 시장 국면(하루 한 번). 실패하면 None — 화면에 표시만 하고 설정은 바꾸지 않음."""
+    key = str(cmr.current_candle_start("1d"))
+    if store.get("phase_key") != key:
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                store["phase"] = cmr.market_phase()
+        except Exception:
+            store["phase"] = None
+        store["phase_key"] = key
+    return store.get("phase")
+
+
+def phase_html(ph) -> str:
+    s = ph["stats"]
+    (nl, rl), (ns, rs) = s["long"], s["short"]
+    return (f'<div class="allot">🧭 <b>시장 국면: {ph["name"]}</b> ({ph["days"]}일째) — BTC {ph["close"]:,.0f} · '
+            f'200일 평균 대비 {ph["gap"]:+.1%} · 60일 수익률 {ph["r60"]:+.1%}<br>'
+            f'<span class="k">5년 검증 이 국면 성과: 추천 신호 롱 {nl}건 {rl:+.2f}R{" (표본 적음)" if nl < 100 else ""} · '
+            f'숏 {ns}건 {rs:+.2f}R{" (표본 적음)" if ns < 100 else ""} · '
+            f'포트폴리오 연환산 {s["port"]} — {s["note"]}. 국면별로 설정을 바꾸는 건 5년 교차 검증에서 효과가 없어 '
+            f'설정은 그대로예요.</span></div>')
+
+
+# ---------------------------------------------------------------- v32.4 장기 후보(그림자 기록) — 표시·기록만
+LT_TRACK_HOURS = 6
+
+
+def _lt_worker(job: dict, n: int) -> None:
+    """뒤에서 실행: (이번 달 명단이 없으면) 명단 만들기 → 기록·클라우드 저장 → 이후 성과 계산. 화면을 막지 않음."""
+    try:
+        if job.get("due"):
+            cmr.cloud_pull(0)                       # 다른 기기(PC↔폰)가 이번 달 명단을 이미 만들었으면 그걸 씀
+            if cmr.longterm_due():
+                job["stage"] = "명단"
+                res = cmr.longterm_scan(n, progress_cb=lambda k, tot, s_: job.update(done=k, total=tot, cur=s_))
+                cmr.record_longterm(res)
+                cmr.cloud_sync(force=True)
+        job["stage"] = "성과"
+        store["lt_track"] = cmr.longterm_tracking()
+        job["error"] = None
+    except Exception as e:
+        job["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    finally:
+        job["running"] = False
+        job["ended"] = time.time()
+
+
+def lt_kick() -> None:
+    """이번 달 명단이 없거나 성과 계산이 6시간 넘게 지났으면 뒤에서 계산 시작 (실패하면 30분 뒤 다시)."""
+    lock = store.setdefault("lt_lock", threading.Lock())
+    with lock:
+        job = store.get("lt_job") or {}
+        if job.get("running") or (job.get("error") and time.time() - job.get("ended", 0) < 1800):
+            return
+        due = cmr.longterm_due()
+        trk = store.get("lt_track")
+        n_months = len(cmr.load_longterm_log()["months"])
+        stale = (n_months > 0 and (trk is None or cmr.utc_now() - trk["at"] > pd.Timedelta(hours=LT_TRACK_HOURS)
+                                   or len(trk.get("rows", [])) != min(n_months, 12)))
+        if not due and not stale:
+            return
+        job = {"running": True, "due": due, "stage": "명단" if due else "성과", "done": 0, "total": 0, "cur": "",
+               "error": None, "started": time.time()}
+        store["lt_job"] = job
+    threading.Thread(target=_lt_worker, args=(job, int(top_n)), daemon=True).start()
+
+
+def _pct(x, signed: bool = True) -> str:
+    return "-" if x is None or (isinstance(x, float) and pd.isna(x)) else (f"{x:+.1%}" if signed else f"{x:.0%}")
+
+
+def render_longterm_section(setups, watch) -> None:
+    lt_kick()
+    log = cmr.load_longterm_log()
+    cur = log["months"][-1] if log["months"] else None
+    job = store.get("lt_job") or {}
+    title = "🌱 장기 후보 — 그림자 기록 (추천 아님)" + (f" · {cur['month']} 명단 {len(cur['sel'])}개" if cur else "")
+    with st.expander(title):
+        st.caption("매달 월봉이 마감되면(한국 1일 09시) 그 뒤 처음 앱을 열 때 **'월봉 수렴 + 긴 바닥'** 코인을 자동으로 골라 "
+                   "기록하고, 이후 성과를 쌓아요. **추천 규칙·순위·위험에는 전혀 안 쓰여요** — 이 조건이 진짜인지 실전 기록으로 "
+                   "확인하는 용도예요.")
+        if job.get("running"):
+            if job.get("stage") == "명단":
+                st.info(f"⏳ 이번 달 명단 만드는 중 {job.get('done', 0)}/{job.get('total') or '?'} {job.get('cur', '')} — "
+                        "코인마다 일봉을 받아서 몇 분 걸려요(처음 한 번은 더 오래). 다른 화면을 봐도 계속 돌아가요.")
+            else:
+                st.info("⏳ 기록 이후 성과 계산 중...")
+        if job.get("error"):
+            st.warning(f"계산이 실패했어요: {job['error']} — 30분 뒤 앱을 열면 다시 시도해요.")
+        if cur:
+            sig_syms = {getattr(s_, "symbol", "") for s_ in setups}
+            watch_syms = {w.get("symbol") for w in watch}
+            st.markdown(f"**{cur['month']} 명단** — 스캔 코인 {cur.get('n', len(cur['p0']))}개 중 {len(cur['sel'])}개 · "
+                        f"기록 {kst(cur['made_at'])} · 기준 가격: {cur.get('price_src', '선물 현재가')}")
+            rows = [{"코인": x["s"].split("/")[0], "수렴": _pct(x.get("f1"), False), "고점 후(주)": x.get("wk"),
+                     "고점 대비": _pct(x.get("dd")), "150일선": {True: "위", False: "아래"}.get(x.get("a150"), "-"),
+                     "90일": _pct(x.get("r90")),
+                     "지금 앱": "🔔 신호" if x["s"] in sig_syms else ("알림 대기" if x["s"] in watch_syms else "")}
+                    for x in cur["sel"]]
+            if rows:
+                st.dataframe(pd.DataFrame(rows), hide_index=True, **_WIDE)
+            else:
+                st.write("이번 달은 조건에 맞는 코인이 없어요.")
+            st.caption("수렴 = 최근 3개월 폭 ÷ 최근 12개월 폭(월봉, 작을수록 좁게 뭉침 · 스캔 코인 중 하위 1/3) · 고점 후 = "
+                       "Bitget 선물 상장 이후 최고점에서 지난 주 수(상위 1/3) · 고점 대비·150일선·90일 = 기록할 때 기준 · "
+                       "'지금 앱' = 지금 추천 목록·알림 목록에 있는지")
+            trk = store.get("lt_track")
+            if trk and trk.get("rows"):
+                st.markdown("**기록 이후 성과** — 기록 시점 가격 → 지금, 같은 비중 · 수수료·펀딩 빼기 전")
+                st.dataframe(pd.DataFrame([{
+                    "명단": r_["month"], "코인": r_["n_sel"], "명단 그냥 보유": _pct(r_["hold"]),
+                    "150일선 위에서만": _pct(r_["ma"]), "스캔 코인 전체": _pct(r_["uni"]), "차이": _pct(r_["diff"]),
+                    "앱 신호 R 명단": (f"{r_['sig_in'][1]:+.2f} ({r_['sig_in'][0]}건)" if r_["sig_in"][0] else "-"),
+                    "앱 신호 R 나머지": (f"{r_['sig_out'][1]:+.2f} ({r_['sig_out'][0]}건)" if r_["sig_out"][0] else "-")}
+                    for r_ in reversed(trk["rows"])]), hide_index=True, **_WIDE)
+                st.markdown(f"- {cmr.longterm_judge_text(trk['judge'])}")
+                if trk.get("detail"):
+                    st.markdown(f"**{trk['rows'][-1]['month']} 명단 코인별**")
+                    st.dataframe(pd.DataFrame(trk["detail"]), hide_index=True, **_WIDE)
+                st.caption(f"마지막 계산 {kst(trk['at'])} · {LT_TRACK_HOURS}시간마다 다시 계산"
+                           + ("" if trk.get("prices_ok") else " · ⚠️ 현재가를 못 받아 수익이 비어 있어요"))
+        elif not job.get("running"):
+            st.write("아직 명단이 없어요. 앱을 열어 두면 자동으로 만들어요.")
+        st.markdown(
+            "**왜 추천이 아닌가요?**\n"
+            "- 5년 검증에서 이 명단 코인에서 나온 앱 4시간봉 신호는 거래당 R이 나머지의 약 2배였어요. 하지만 매달 같은 수의 "
+            "코인을 **무작위로** 골라도 그만큼 나오는 경우가 5~18%라 우연을 배제하지 못했어요.\n"
+            "- 10배 이상 오른 코인 7개는 모두 2022~23년 바닥 한 번에서 나왔어요. 사이클 한 번이라 '미리 고르는 법'은 확인하지 못했어요.\n"
+            "- 2025-10-10 급락 꼬리가 12개월 폭을 키워서 2026-10 명단까지는 '수렴'이 실제보다 좋아 보이는 코인이 있어요.\n\n"
+            "**그래도 쓰고 싶다면** — 명단 코인이라도 **앱 신호가 뜰 때만** 평소 규칙대로 들어가세요. 장기 보유는 아주 소액으로, "
+            "150일선 아래로 마감하면 쉬는 쪽으로.\n\n"
+            f"**판정 (미리 정함)** — 명단 {cmr.LT_JUDGE_MONTHS}개(1년)가 쌓이면 ① 명단 코인 앱 신호의 거래당 R이 나머지보다 높고"
+            f"(명단 쪽 {cmr.LT_JUDGE_MIN_SIG}건 이상) ② 명단 평균이 전체 평균보다 높은 달이 {cmr.LT_JUDGE_MONTHS}달 중 "
+            f"{cmr.LT_JUDGE_WIN}달 이상이면 '쓸만한 후보'. 적용 여부는 그때 따로 결정해요.")
+
+
+def render_held(key: str) -> None:
+    """v35.3 📌 보유 포지션 관리표(수동 거래용). 추천대로 들어갔다면 지금 걸어 둘 주문과 할 일."""
+    if store["lock"].acquire(timeout=3):   # v35.9: 연구실·내보내기 같은 긴 작업 중이면 기다리지 않고 저장된 기록으로 보여줌
+        try:
+            store["track_refresh"] = cmr.refresh_tracks()
+        except Exception as _e:
+            print(f"[warn] 추적 갱신 실패: {_e}")
+        finally:
+            store["lock"].release()
+    rows_ = L.manage_pick(cmr.load_tracks())     # v35.4: 보유·대기 + 최근 36시간 안에 청산·미체결된 것
+    if not rows_:
+        return
+    held = [t for t in rows_ if t["status"] == "보유"]
+    live_ = {}
+    if held:   # v35.4: 실시간 가격으로 손절선·목표1 도달을 바로 알림(1분에 한 번)
+        cache_ = store.get("held_px") or {}
+        if cache_.get("at") is None or (cmr.utc_now() - cache_["at"]).total_seconds() > 60:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cache_ = {"at": cmr.utc_now(), "px": cmr._last_prices("bitget", sorted({t["symbol"] for t in held}))}
+                store["held_px"] = cache_
+            except Exception:
+                cache_ = {"at": cmr.utc_now(), "px": {}}
+                store["held_px"] = cache_      # 실패해도 1분 동안은 다시 묻지 않음
+        live_ = cache_.get("px") or {}
+    n_open = sum(t["status"] in ("보유", "대기") for t in rows_)
+    n_closed = len(rows_) - n_open
+    st.markdown(f"#### 📌 포지션 관리 — 보유 {n_open} · 최근 정리 {n_closed}")
+    df_all, need, urg = L.manage_table(sorted(rows_, key=lambda x: str(x.get("signal_ts", ""))),
+                                       risk_cfg.account_balance, risk_cfg.risk_per_trade_pct, live_)
+    df = df_all[[c for c in df_all.columns if not c.startswith("_")]]
+    def _sty(row):
+        i = row.name
+        bg = ("background-color: rgba(220,38,38,.22); font-weight:700" if urg[i] else
+              "background-color: rgba(250,204,21,.28); font-weight:700" if need[i] else "")
+        dim = "color: rgba(128,128,128,.95)" if bool(df_all["_closed"].iloc[i]) else ""
+        return [bg if c == "👉 할 일" else dim for c in row.index]
+    def _pl(v):
+        return "color:#16a34a;font-weight:700" if isinstance(v, str) and v.startswith("+") else ("color:#dc2626;font-weight:700" if isinstance(v, str) and v.startswith("-") and v != "-" else "")
+    try:
+        sty = df.style.apply(_sty, axis=1).map(_pl, subset=["손익"])
+    except AttributeError:   # 옛 pandas
+        sty = df.style.apply(_sty, axis=1).applymap(_pl, subset=["손익"])
+    view = st.radio("보기", ["📋 표", "📱 카드", "🔢 엑셀형"], horizontal=True, key=f"held_view_{key}", label_visibility="collapsed")
+    if view.startswith("📱"):
+        st.markdown(L.manage_cards_html(df_all, need, urg), unsafe_allow_html=True)
+    elif view.startswith("🔢"):     # 정렬·CSV 내려받기가 되는 표
+        st.dataframe(sty, hide_index=True, **_WIDE)
+    else:
+        st.markdown(L.manage_table_html(df_all, need, urg), unsafe_allow_html=True)
+    chk = max(((t.get("checked", "") or "") for t in held), default="")
+    st.caption("빨강 = 바로 할 일 · 노랑 = 할 일 · 회색 = 최근 정리됨(36시간 표시, 할 일 아래) · 손절가 = 지금 걸어 둘 손절 주문 · "
+               "불타기(박스 돌파·되돌림·눌림목만) = 목표1에 내 진입 수량의 0.5배, 목표1에 닿으면 손절은 본전 → 그 봉 마감 뒤 추적 손절"
+               + (f" · 실시간 가격 {kst(store['held_px']['at'])}" if live_ and store.get("held_px") else "")
+               + (f" · 기록 계산 {kst(chk)}" if chk else ""))
+    if not held:
+        return
+    with st.expander("포지션별 자세한 할 일"):
+        st.markdown("".join(L.held_detail_html(t_) for t_ in sorted(held, key=lambda x: str(x.get("signal_ts", "")))),
+                    unsafe_allow_html=True)
+        st.caption("ⓘ " + L.HOLD_EVIDENCE)
+
+
+def render_today() -> None:
+    now_kst = pd.Timestamp.now(tz="UTC").tz_localize(None) + pd.Timedelta(hours=9)
+    st.markdown(f"### 📅 {now_kst:%m월 %d일} 오늘의 투자")
+    st.caption(f"⏱ 진입 시간: 돌파·되돌림 봉 마감 후 2시간 안(4시간 넘으면 건너뛰기) · 눌림목 8시간 안 · "
+               f"빗각·꼬리 그날 21시까지 · 다음 갱신 {kst(cmr.next_candle_close(res_tf))}")
+    live_refresh_if_due()
+    try:
+        render_held("today")          # v35.3: 첫 화면 맨 위에 보유 포지션 관리표
+    except Exception as _e:
+        st.caption(f"📌 보유 포지션 표시 실패: {type(_e).__name__}: {str(_e)[:120]}")
+    r = store["result"]
+    active_all = [s for s in r["all_setups"] if getattr(s, "health", "") != "paused"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        setups = cmr.cap_correlated_exposure(active_all, risk_cfg) if active_all else []
+    _mk = lambda s: L.entry_label(s) == "진입(시장가)"
+    ready = sorted([s for s in setups if s.live_status == "ready" or (s.live_status == "chase" and _mk(s))],
+                   key=L.sort_key, reverse=True)
+    waiting = [s for s in setups if s.live_status == "chase" and not _mk(s)]
+    slots = cmr.available_slots(risk_cfg)
+    todo = ready[:slots] if slots > 0 and not breaker else []   # v35.9: 손실 한도면 오늘 새 진입 0
+    pf = get_portfolio()
+    watch = (r.get("filter_stats") or {}).get("watchlist") or []
+    sig_notional = sig_risk = 0.0
+    ev_now = cmr.active_event()
+    for s in todo:
+        mult = (getattr(s, "risk_mult", 1.0) or 1.0) * (cmr.EVENT_RISK_MULT if ev_now else 1.0)
+        sz = cmr.apply_liquidity_cap(cmr.calculate_position_size(L.market_price(s), s.sl, dataclasses.replace(
+            risk_cfg, risk_per_trade_pct=risk_pct * mult)), getattr(s, "vol24h", None))
+        sig_notional += sz["notional"]
+        sig_risk += sz["risk_amount"]
+    port_notional = (pf["gross"] * bal_port) if pf else 0.0
+    n_adj = sum(1 for x in (pf or {}).get("rows", []) if x["status"] != "유지")
+    gate_txt = ""
+    if pf and (pf.get("gate") or {}).get("enabled"):
+        gate_txt = (" (🟢 관문 켜짐" if pf["gate"]["on"] else " (🔴 관문 꺼짐") + \
+                   (" · 오늘 바뀜)" if pf["gate"].get("changed") else ")")
+    lev = (sig_notional + port_notional) / balance if balance else 0.0
+    alloc_txt = ((f"신호 매매 계좌 전체 ({bal_sig:,.0f} USDT) 기준 + 추세 포트폴리오 계좌의 {port_alloc}% ({bal_port:,.0f} USDT) 추가"
+                  if port_overlay else
+                  f"신호 매매 {100 - port_alloc}% ({bal_sig:,.0f} USDT) · 추세 포트폴리오 {port_alloc}% ({bal_port:,.0f} USDT)")
+                 if tsm_on else f"신호 매매 100% ({balance:,.0f} USDT) · 추세 포트폴리오 꺼짐")
+    n_maj = sum(1 for s in todo if getattr(s, "group", "") == "메이저")
+    st.markdown(f'<div class="allot">📋 <b>오늘 할 일</b>: 신규 진입 {len(todo)}건(메이저 {n_maj} · 일반 알트 {len(todo) - n_maj}) · '
+                f'지정가 대기 {len(waiting)}건 · '
+                f'포트폴리오 조정 {n_adj}건{gate_txt} · 알림 {min(len(watch), 5)}건<br>'
+                f'💼 <b>계좌 배분</b>: {alloc_txt}<br>'
+                f'📊 <b>전체 노출</b>: 신규 진입 ${sig_notional:,.0f} + 포트폴리오 보유 ${port_notional:,.0f} '
+                f'= 계좌의 <b>{lev:.1f}배</b> · 신규 진입이 모두 손절되면 −${sig_risk:,.0f} (계좌의 {sig_risk / balance * 100:.1f}%)'
+                f'</div>', unsafe_allow_html=True)
+    ph = get_phase()
+    if ph:
+        st.markdown(phase_html(ph), unsafe_allow_html=True)
+    nxt = cmr.next_events(n=3)
+    if ev_now:
+        st.warning(f"📅 {cmr.event_text(ev_now)} — 신규 진입 위험 ½ · 시장가 자제 · 손절 주문 확인")
+    _dt = cmr.fomc_drift_text(r.get("event_drift"))
+    if _dt:
+        st.caption(_dt)
+    if nxt:
+        st.caption("📅 다가오는 일정: " + " · ".join(cmr.event_text(x) for x in nxt))
+    if lev > 3:
+        st.warning(f"전체 노출이 계좌의 {lev:.1f}배예요 — 신규 진입 수를 줄이세요(알트는 같이 움직임).")
+    st.markdown("#### ① 오늘 진입할 신호")
+    if ready and slots > 0:
+        st.caption(f"우선순위 순 · 리스크 한도 안에서 새로 잡을 수 있는 포지션 {slots}개")
+        render(ready[:slots])
+        if len(ready) > slots:
+            st.caption(f"한도 밖 {len(ready) - slots}개는 '📋 추천' 화면에서 참고용으로 볼 수 있어요.")
+    elif ready:
+        st.warning("진입 신호가 있지만 총 리스크 한도에 도달했어요. 기존 포지션이 정리된 뒤에 검토하세요.")
+    else:
+        st.write("오늘은 새로 진입할 신호가 없어요." + (f" 지정가 대기 중인 신호 {len(waiting)}개는 '📋 추천' 화면에서 "
+                                              "지정가를 걸어두세요." if waiting else ""))
+    render_portfolio_section()
+    st.markdown("#### ③ 알림 걸어둘 코인")
+    watch = (r.get("filter_stats") or {}).get("watchlist") or []
+    if watch:
+        st.caption("거래소 앱에서 경계 가격에 가격 알림을 걸어두세요. 경계 밖에서 봉이 마감하면 신호로 올라와요.")
+        for w in watch[:5]:
+            st.markdown(L.watch_line(w), unsafe_allow_html=True)
+    else:
+        st.write("지금 박스 경계에 붙어 있는 코인이 없어요.")
+    st.markdown("#### ④ 체크리스트")
+    st.markdown("- 진입했다면 **손절 주문을 거래소에 바로 등록**했나요?\n"
+                "- 보유 포지션 수를 설정의 '지금 보유 중인 포지션 수'에 반영했나요?\n"
+                "- 어제 청산한 거래를 '📋 추천' 화면 아래 '매매 결과 기록'에 적었나요? (서킷브레이커용)\n"
+                "- 자동 방어 경고(⚠️·⏸)가 있으면 그 유형은 비중을 줄이거나 쉬세요.")
+    try:
+        render_longterm_section(setups, watch)
+    except Exception as e:   # 그림자 기록이 화면을 깨뜨리지 않게
+        st.caption(f"🌱 장기 후보 표시 실패: {type(e).__name__}: {str(e)[:120]}")
+    render_simulator()
+
+
+fragment = getattr(st, "fragment", None)
+if page.endswith("오늘의 투자"):
+    render_today()
+    if fragment is not None:   # v32.8: 첫 화면도 켜둔 채 봉이 마감되면 자동으로 새로 분석(예전엔 추천 화면에서만 됐음)
+        @fragment(run_every=30)
+        def _bar_watch() -> None:
+            if _needs_page_reload():
+                st.rerun()
+        _bar_watch()
+    st.stop()
+if fragment is not None:
+    recommendations = fragment(run_every=live_sec)(recommendations)
+recommendations()
+
+# ---------------------------------------------------------------- 실전 추천 자동 추적
+# v29.6: 화면을 열 때 다른 기기(PC↔폰) 기록을 당겨와 합치고, 진행 중인 기록은 10분마다 다시 계산
+with store["lock"]:
+    try:
+        store["track_refresh"] = cmr.refresh_tracks()
+    except Exception as _e:
+        print(f"[warn] 추적 갱신 실패: {_e}")
+_tracks = cmr.load_tracks()
+_held = L.manage_pick(_tracks)        # v35.4: 보유 + 최근 36시간 안에 정리된 것도
+if _held:
+    try:
+        render_held("rec")            # v35.3: 수동 거래용 관리표
+    except Exception as _e:
+        st.caption(f"📌 보유 포지션 표시 실패: {type(_e).__name__}: {str(_e)[:120]}")
+if _tracks:
+    with st.expander(f"📈 실전 추천 추적 ({len(_tracks)}건)"):
+        st.caption("앱이 낸 추천을 '그대로 모두 진입했다면'으로 가정하고, 이후 실제 완성봉으로 체결·손절·익절 결과를 "
+                   "자동 계산해요. 과거 검증이 아니라 지금 시장에서의 성과예요.")
+        rows_, notes_ = cmr.tracking_summary(_tracks, cmr.load_lab_reference())
+        if rows_:
+            st.dataframe(pd.DataFrame(rows_), hide_index=True, **_WIDE)
+        for n_ in notes_:
+            st.markdown(f"- {n_}")
+        # v30.2: 진행 중(대기·보유)은 전부 + 끝난 기록은 최근 30건. 코인 이름으로 찾기 (예전엔 최근 12건만 보여서
+        # 그 뒤 추천이 많이 나오면 이미 끝난 기록이 목록에서 밀려 '사라진' 것처럼 보였음)
+        q_t = st.text_input("🔍 코인으로 찾기 (예: AVAX) — 비우면 진행 중 전부 + 끝난 최근 30건", key="track_find").strip().upper()
+        q_t = q_t.replace("/USDT", "").replace(":USDT", "")
+        if q_t:
+            show_ = [t for t in _tracks if t["symbol"].split("/")[0] == q_t or q_t in str(t.get("perp", ""))]
+        else:
+            act_ = [t for t in _tracks if t["status"] in cmr.ACTIVE_TRACK]
+            show_ = act_ + [t for t in _tracks if t["status"] not in cmr.ACTIVE_TRACK][-30:]
+        show_ = sorted(show_, key=lambda t: str(t["signal_ts"]), reverse=True)
+        bar_ = pd.Timedelta(cmr.TIMEFRAME)
+        recent = [{"코인": t["symbol"].split("/")[0], "유형": t["family"], "방향": "롱" if t["direction"] == "long" else "숏",
+                   "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_ + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                   "상태": t["status"], "R": t.get("R") if t["status"] == "종료" else (
+                       round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
+                   "청산": t.get("reason", "") + (" · 직접 추가" if t.get("recovered") else ""),
+                   "확인": (pd.Timestamp(t["checked"]) + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M") if t.get("checked") else ""}
+                  for t in show_]
+        if recent:
+            st.dataframe(pd.DataFrame(recent), hide_index=True, **_WIDE)
+        elif q_t:
+            st.warning(f"{q_t}: 추적 기록이 없어요. 아래 '추적에 안 보이는 추천 다시 찾기'로 넣을 수 있어요.")
+        st.caption("ⓘ 보유 중인 R은 마지막 4시간봉 종가 기준(아직 안 끝난 값). 'R'·'청산'은 Bitget 선물 완성봉으로 계산하고, "
+                   "PC·폰 기록은 클라우드(Gist)로 합쳐요 — 더 진행된 상태(종료 > 보유 > 대기)가 남아요. "
+                   "실제 체결 가격·시점과는 조금 다를 수 있어요. '확인 불가' = 오래도록 차트를 받을 수 없어 끝낸 기록.")
+
+# v32.9: 건너뛴 눌림목 그림자 기록 — '건너뛴 게 맞았나' 확인용
+_skips = cmr.load_tracks(cmr.SKIP_TRACK_FILE)
+if _skips:
+    with st.expander(f"⏭ 건너뛴 눌림목 기록 ({len(_skips)}건 · 들어갔다면)"):
+        sm_ = cmr.skip_tracking_summary(_skips, _tracks)
+        a_, b_ = sm_["skip"], sm_["peer"]
+        fmt_ = lambda d: (f"끝남 {d['closed']}건 합 {d['sumR']:+.2f}R" + (f" (평균 {d['avgR']:+.2f}R, 손절 {d['stops']}건)" if d["avgR"] is not None else "")
+                          + f" · 보유 {d['open']}건 지금 {d['openR']:+.2f}R")
+        st.markdown(f"- **건너뛴 눌림목**: {fmt_(a_)}\n- **같은 기간 추천된 눌림목**: {fmt_(b_)}")
+        st.caption("건너뛴 쪽 평균이 추천된 쪽보다 계속 낮으면 규칙이 맞는 거예요. 실전 30건이 쌓이면 다시 판단해요. "
+                   "이 기록은 자동 방어·승격·코인당 한 포지션 계산에는 섞지 않아요.")
+        bar_s = pd.Timedelta(cmr.TIMEFRAME)
+        rows_s = [{"코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏",
+                   "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_s + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                   "상태": t["status"], "R": t.get("R") if t["status"] == "종료" else (
+                       round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
+                   "청산": t.get("reason", "")}
+                  for t in sorted(_skips, key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
+        st.dataframe(pd.DataFrame(rows_s), hide_index=True, **_WIDE)
+
+# v35.5: 🚧 거시 필터로 막힌 신호 기록 — '필터가 없었다면', 진입 대상 아님
+_mbs = cmr.load_tracks(cmr.MACRO_TRACK_FILE)
+_mbsum = cmr.macro_block_summary(_mbs, _tracks) if _mbs else None
+if _mbsum and _mbsum["rows"]:
+    with st.expander(f"🚧 거시 필터로 막힌 신호 기록 ({len(_mbsum['rows'])}건 · 들어갔다면)"):
+        sm_ = _mbsum
+        fmt_ = lambda d: (f"{d['n']}건 · 끝남 {d['closed']}건 합 {d['sumR']:+.2f}R"
+                          + (f" (평균 {d['avgR']:+.2f}R, 손절 {d['stops']}건)" if d["avgR"] is not None else "")
+                          + f" · 보유 {d['open']}건 지금 {d['openR']:+.2f}R")
+        st.markdown(f"- **막힌 신호 전체**: {fmt_(sm_['block'])}\n"
+                    f"  - 롱 {fmt_(sm_['long'])}\n  - 숏 {fmt_(sm_['short'])}\n"
+                    f"- **'BTC 합의 때만 막기'였다면 풀렸을 신호**: {fmt_(sm_['m3'])}\n"
+                    f"- **그래도 막혔을 신호**: {fmt_(sm_['m3_keep'])}\n"
+                    f"- **같은 기간 추천된 신호**: {fmt_(sm_['peer'])}")
+        st.caption("막힌 쪽 평균이 추천된 쪽보다 계속 낮으면 필터가 맞는 거예요. '풀렸을 신호'가 30건 넘게 쌓여 평균이 플러스면 "
+                   "'BTC 합의 때만 막기'를 다시 검토해요(규칙은 사용자 결정으로만 바꿔요). "
+                   "BTC 합의 = 롱을 막을 때 BTC 일봉이 50일선 아래, 숏을 막을 때 위. "
+                   "흔들림 상위 1/3 눌림목과 이미 포지션이 있는 코인은 필터가 없어도 못 들어갔을 신호라 빼요. 자동 방어·승격·코인당 한 포지션 계산에는 섞지 않아요.")
+        bar_m = pd.Timedelta(cmr.TIMEFRAME)
+        rows_m = [{"코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏", "유형": t.get("family", ""),
+                   "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_m + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                   "거시 점수": t.get("macro_score"),
+                   "BTC 50일선": {True: "위", False: "아래"}.get(t.get("btc_up50"), "-"),
+                   "BTC 합의면": "풀림" if t.get("m3_release") else ("막힘" if t.get("btc_up50") is not None else "-"),
+                   "상태": t["status"], "R": t.get("R") if t["status"] == "종료" else (
+                       round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
+                   "청산": t.get("reason", "")}
+                  for t in sorted(_mbsum["rows"], key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
+        st.dataframe(pd.DataFrame(rows_m), hide_index=True, **_WIDE)
+
+# v33: 👻 그림자 기록 — 스프링(박스 상단 확인) · 20/50 눌림 재교차, 진입 대상 아님
+_shadows = cmr.load_tracks(cmr.SHADOW_TRACK_FILE)
+with st.expander(f"👻 그림자 기록 ({len(_shadows)}건 · 스프링 · 20/50 재교차 · 들어갔다면)"):
+    if not _shadows:
+        st.caption("아직 기록이 없어요. 분석을 실행하면 최근 3일 신호부터 쌓여요.")
+    else:
+        sm_sh = cmr.shadow_tracking_summary(_shadows)
+        ref_ = {"스프링": "과거 재구성 거래당 +0.16R(2021~23) · +0.19R(2024~)", "20/50 재교차": "과거 재구성 거래당 +0.29R(2021~23) · +0.19R(2024~)"}
+        lines_ = []
+        for fam_, d_ in sm_sh.items():
+            body_ = (f"끝남 {d_['closed']}/{cmr.SHADOW_DECIDE_N}건 합 {d_['sumR']:+.2f}R"
+                     + (f" (평균 {d_['avgR']:+.2f}R, 승률 {d_['win']:.0%}, 손절 {d_['stops']}건)" if d_["avgR"] is not None else "")
+                     + f" · 보유 {d_['open']}건 지금 {d_['openR']:+.2f}R · 롱 {d_['long']} 숏 {d_['short']}")
+            if d_["decision"]:
+                body_ += f" → **{d_['decision']}**"
+            lines_.append(f"- **{fam_}**: {body_}  \n  <span style='font-size:0.8em;color:#888'>{ref_[fam_]}</span>")
+        st.markdown("\n".join(lines_), unsafe_allow_html=True)
+        st.caption("판단 기준(미리 정함): 유형별로 끝난 기록이 30건 쌓였을 때 평균 R이 0보다 크면 '위험 ¼ 시험 운용' 제안, "
+                   "0 이하면 기록 중단 제안. 이 기록은 실전 추천·자동 방어·승격·코인당 한 포지션 계산에 섞지 않아요"
+                   "(그림자끼리는 유형별로 코인당 한 포지션).")
+        bar_h = pd.Timedelta(cmr.TIMEFRAME)
+        rows_h = [{"유형": t.get("family", ""), "코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏",
+                   "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_h + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                   "상태": t["status"], "R": t.get("R") if t["status"] == "종료" else (
+                       round(t["live"]["R_now"], 2) if t.get("live") and t["live"].get("R_now") is not None else None),
+                   "청산": t.get("reason", "")}
+                  for t in sorted(_shadows, key=lambda t: str(t["signal_ts"]), reverse=True)[:80]]
+        st.dataframe(pd.DataFrame(rows_h), hide_index=True, **_WIDE)
+
+# v35: 💸 펀딩 쏠림 실전 기록 — 쏠림(위험 ½) 추천과 나머지의 실전 성적을 따로 보여 줌
+if getattr(cmr, "FUNDING_CROWD", False):
+    _ft = [t for t in cmr.load_tracks() if "funding_crowd" in t]
+    _fc = [t for t in _ft if t.get("funding_crowd")]
+    with st.expander(f"💸 펀딩 쏠림 실전 기록 (쏠림 {len(_fc)}건 / v35 이후 {len(_ft)}건)"):
+        if not _ft:
+            st.caption("v35 이후 새 추천부터 신호 봉 마감까지 최근 3일 펀딩 평균을 함께 저장해요. 쏠림 = 롱인데 연 +20% 초과, 숏인데 연 −20% 미만.")
+        else:
+            def _fsum(xs):
+                done = [x["R"] for x in xs if x.get("status") == "종료" and x.get("R") is not None]
+                return f"{len(xs)}건(끝남 {len(done)}건" + (f", 평균 {sum(done) / len(done):+.2f}R)" if done else ")")
+            st.markdown(f"쏠림 **{_fsum(_fc)}** · 쏠리지 않음 {_fsum([t for t in _ft if not t.get('funding_crowd')])}")
+            st.caption("5년 검증(Binance 펀딩, v34 3종): 쏠림 2021~23 −0.37R · 2024~ +0.05R, 쏠리지 않음 +0.47R · +0.42R. "
+                       "실전 숫자는 건수가 적을 때 크게 흔들리니 참고만 하세요. 진입 대상 아님.")
+            bar_f = pd.Timedelta(cmr.TIMEFRAME)
+            rows_f = [{"코인": t["symbol"].split("/")[0], "방향": "롱" if t["direction"] == "long" else "숏",
+                       "신호 봉 마감(한국)": (pd.Timestamp(t["signal_ts"]) + bar_f + pd.Timedelta(hours=9)).strftime("%m-%d %H:%M"),
+                       "3일 펀딩(연)": (f"{t['funding_f3'] * 100:+.0f}%" if t.get("funding_f3") is not None else "—"),
+                       "쏠림": "예" if t.get("funding_crowd") else "", "상태": t["status"],
+                       "R": t.get("R") if t["status"] == "종료" else None}
+                      for t in sorted(_ft, key=lambda t: str(t["signal_ts"]), reverse=True)[:60]]
+            st.dataframe(pd.DataFrame(rows_f), hide_index=True, **_WIDE)
+
+# v35.1: 🔄 30일 되돌림 전진 시험 — 규칙을 고정해 두고 앞으로의 결과로만 판정 (기록·표시만, 매매에 안 씀)
+with st.expander("🔄 30일 되돌림 전진 시험 (기록만 · 매매에 안 씀)"):
+    st.caption("ETF 이후 2024년엔 '지난 30일 흐름과 다음 30일 흐름이 반대'였지만 2025~26년엔 사라졌어요. 과거 자료로는 판단이 안 돼서 "
+               f"규칙을 고정해 두고 {cmr.REVERSAL_START}부터 매주 일요일(UTC) 기준으로 코인 10개({', '.join(cmr.REVERSAL_COINS)})의 결과만 모아 판정해요. "
+               f"판정: 기준일 {cmr.REVERSAL_WEEKS}개 결과가 다 나오면 한 번 — 합친 순위상관 ≤ {cmr.REVERSAL_IC_MAX} 이고 음수 코인 "
+               f"{cmr.REVERSAL_NEG_COINS}개 이상이면 '되돌림 확인'(그때 매매 규칙 후보로 따로 검증).")
+    _rk = "rev_" + str(cmr.utc_now().date())
+    if st.button("현황 계산", key="rev_btn") or _rk in st.session_state:
+        try:
+            if _rk not in st.session_state:
+                with st.spinner("Bitget 일봉 받는 중…"):
+                    st.session_state[_rk] = cmr.reversal_forward_stats(cmr.EXCHANGES[0] if cmr.EXCHANGES else "bitget")
+            _rv = st.session_state[_rk]
+            if _rv["n_done"] == 0:
+                st.info(f"아직 결과가 나온 기록이 없어요. 첫 결과는 {_rv['first_result_at'].date()} 이후, 판정은 {_rv['verdict_at'].date()} 이후예요.")
+            else:
+                _ic = "—" if _rv["ic"] is None else f"{_rv['ic']:+.2f}"
+                _hit = "—" if _rv["hit"] is None else f"{_rv['hit']:.0%}"
+                st.markdown(f"**{_rv['status']}** · 결과 나온 기준일 {_rv['weeks_done']}/{cmr.REVERSAL_WEEKS}주 · 기록 {_rv['n_done']}개 · "
+                            f"합친 순위상관 {_ic} · 음수 코인 {_rv['neg_coins']}개 · 되돌림 적중 {_hit} · 판정 {_rv['verdict_at'].date()} 이후")
+                st.caption("판정 전 숫자는 참고만 하세요(독립 30일 구간이 적어 크게 흔들려요).")
+            if _rv["rows"]:
+                _df_rv = pd.DataFrame([{"기준일": r["base"].strftime("%Y-%m-%d"), "코인": r["coin"], "지난 30일": f"{(math.exp(r['past']) - 1) * 100:+.1f}%",
+                                        "다음 30일": ("—" if r["next"] is None else f"{(math.exp(r['next']) - 1) * 100:+.1f}%")}
+                                       for r in sorted(_rv["rows"], key=lambda r: (r["base"], r["coin"]), reverse=True)[:40]])
+                st.dataframe(_df_rv, hide_index=True, **_WIDE)
+            if _rv["missing"]:
+                st.caption("Bitget에서 못 받은 코인: " + ", ".join(_rv["missing"]))
+        except Exception as e:
+            st.warning(f"되돌림 기록 계산 실패: {e}")
+
+# v34: 🔁 청산 변경 확인 — 같은 추천을 옛 청산(v33)으로 했다면, 짝지어 100건에서 한 번 판단
+if getattr(cmr, "OLD_EXIT_ON", False):
+    _olds = cmr.load_tracks(cmr.OLD_EXIT_TRACK_FILE)
+    _oe = cmr.old_exit_summary(cmr.load_tracks(), _olds)
+    with st.expander(f"🔁 v34 청산 변경 확인 ({_oe['n']}/{_oe['need']}건 · 옛 청산이었다면)"):
+        if not _olds:
+            st.caption("아직 기록이 없어요. v34 이후 새 추천부터 옛 청산(손절폭·목표1 원래대로, 추적 1/0.75 ATR, 보유 60봉) 결과를 함께 쌓아요.")
+        else:
+            if _oe["n"]:
+                st.markdown(f"끝난 짝 **{_oe['n']}건**: 새 청산 평균 **{_oe['new_avg']:+.2f}R** · 옛 청산 평균 {_oe['old_avg']:+.2f}R · "
+                            f"차이 **{_oe['diff']:+.2f}R/거래**" + (f" → **{_oe['decision']}**" if _oe["decision"] else "")
+                            + f"  \n유형별: " + " · ".join(f"{f} {n}건" + (f" {d:+.2f}R" if d is not None else "")
+                                                         for f, (n, d) in _oe["by_family"].items()))
+            st.caption(f"옛 청산 기록 중 보유 {_oe['open_old']}건. 판단(미리 정함): 짝 {_oe['need']}건이 쌓이면 한 번만 봐서 새 청산이 "
+                       f"거래당 {abs(cmr.OLD_EXIT_REVERT_R):.2f}R 넘게 뒤처지면 '되돌리기 제안', 아니면 유지. 그 전에는 흔들림이 커서"
+                       "(30건이면 진짜로 나아도 나빠 보일 확률 약 35%) 숫자만 보고 바꾸지 않아요. 진입 대상 아님.")
+
+# v30.2: 추천받아 들어갔는데 추적에 안 보일 때 — 최근 3일 신호를 지금 규칙으로 다시 찾아 넣기
+with st.expander("🔧 추적에 안 보이는 추천 다시 찾기"):
+    st.caption("들어간 코인 이름을 넣으면, 최근 3일(4시간봉 18개) 안에 켜둔 매매법 규칙으로 나왔던 신호를 Bitget 선물 차트로 다시 찾아요. "
+               "그때의 거시 필터·동시 추천 개수 제한은 다시 확인하지 않으니, 실제로 받은 추천과 같은 줄(시각·방향)을 골라 넣으세요.")
+    rq_ = st.text_input("코인 (예: AVAX)", key="recover_q").strip().upper().replace("/USDT", "").replace(":USDT", "")
+    ss_ = st.session_state
+    if ss_.get("recover_msg"):
+        st.success(ss_.pop("recover_msg"))
+    if rq_ and st.button("🔎 최근 신호 찾기", key="recover_go"):
+        with store["lock"]:
+            buf_ = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf_):
+                    ss_["recover_hits"] = cmr.find_recent_signals(rq_)
+                ss_["recover_q_done"] = rq_
+            except Exception:
+                ss_["recover_hits"], ss_["recover_q_done"] = [], rq_
+                st.code(traceback.format_exc(), language=None)
+    if ss_.get("recover_q_done") == rq_ and rq_:
+        hits_ = ss_.get("recover_hits") or []
+        if not hits_:
+            st.info(f"{rq_}: 최근 3일 안에 켜둔 매매법 규칙의 신호가 없어요. 코인 이름이나 켜둔 신호 유형을 확인해 주세요.")
+        for k_, h_ in enumerate(hits_):
+            m_ = h_.get("mult") or 1
+            c1_, c2_ = st.columns([4, 1])
+            c1_.markdown(f"**{h_['symbol'].split('/')[0]}** · {h_['family']} · {'롱' if h_['direction'] == 'long' else '숏'} · "
+                         f"신호 봉 마감 {h_['close_kst']} · 진입 {L.fmt_price(h_['entry'] * m_)} · 손절 {L.fmt_price(h_['sl'] * m_)} · "
+                         f"목표1 {L.fmt_price(h_['tp1'] * m_)}")
+            if c2_.button("추적에 넣기", key=f"recover_add_{k_}"):
+                with store["lock"]:
+                    msg_ = cmr.add_recovered_track(h_)
+                ss_["recover_msg"] = f"{h_['symbol'].split('/')[0]} {h_['close_kst']}: {msg_}"
+                st.rerun()
+
+# ---------------------------------------------------------------- 부가 기능
+with st.expander("📖 용어 / 사용법"):
+    st.markdown(
+        "- **진입(지정가)**: 이 가격에 지정가 주문을 걸어요. 시장가로 쫓아 들어가지 않는 게 핵심입니다.\n"
+        "- **손절**: 이 가격에 닿으면 무조건 정리. 수량은 '손절 시 손실이 계좌의 리스크 %'가 되도록 계산돼 있어요.\n"
+        "- **청산 계획(v29)**: 목표1(추적 시작)에 닿아도 팔지 않고 손절을 진입가로 올림 → 이후 최고가(롱)·최저가(숏)에서 "
+        "카드에 적힌 폭(v34: 세 유형 모두 0.5 ATR)만큼 되돌리면 전량 정리. 최대 보유 박스 돌파·되돌림 10일(60봉), 눌림목 20일(120봉). "
+        "진입 직후 손절 주문과 트레일링 주문(활성화 가격 = 목표1, 되돌림 % = 카드 값)을 함께 걸어두면 돼요 — "
+        "봉 마감마다 손절을 손으로 옮기는 것과 결과가 비슷했어요(15분봉 5년 시험).\n"
+        "- **🔧 v34 청산 조율**: 박스 돌파·되돌림·눌림목의 손절폭은 예전의 0.75배, 목표1(추적 시작)은 돌파·눌림목 1.5배 멀리·되돌림 0.75배 가깝게, "
+        "추적 0.5 ATR. 5년 검증에서 거래당 수익이 커진 대신 이기는 비율은 4건 중 1건 정도로 줄고 연패가 길어져요. "
+        "같은 위험이면 손절이 가까워 수량이 약 1.33배예요. 옛 청산이었다면 어땠을지 뒤에서 같이 기록해 100건에서 한 번 비교해요.\n"
+        "- **➕ 불타기(v32.7)**: 박스 돌파·돌파 후 되돌림·추세 눌림목이 목표1에 처음 닿으면 처음 수량의 0.5배 추가. "
+        "진입할 때 목표1 가격에 역지정가 주문을 같이 걸어 두면 돼요. 추가분도 같은 추적 손절로 함께 정리. "
+        "5년 검증: 같은 최대 낙폭 연수익 전 신호 6/6·수동 6/6(두 번 통과), 거래당 +0.43 → +0.51R. 같은 개수를 무작위 시점에 넣으면 효과 없음.\n"
+        "- **🔁 돌파 후 되돌림**: v35.2부터 켈리 비중 1.39배(예전 '실전 30건까지 절반'은 없앰). **📈 추세 눌림목**: 위험 ½ 고정 × 켈리 0.93.\n"
+        "- **🧪 빗각 지지(v31 시험 운용)**: 일봉에서 큰 저점 → 가장 큰 양봉 고가로 각도를 잡고, 그 각도를 이후 주요 꼭짓점 6곳에 평행 복사한 선에 "
+        "닿고 위에서 마감(200일선 위)하면 09시 시장가 롱. 손절 = 진입가 − 2 일봉 ATR, 목표 5R 뒤 1.5 ATR 추적, 최대 30일. 위험 ¼로 시작, "
+        "실전 30건 평균이 플러스면 0.5배로 승격. v31.1: 사용자 결정으로 BTC 대상승 국면일 때만(항상 켬).\n"
+        "- **🧪 아래꼬리 연속(v32 시험 운용)**: 일봉 아래꼬리(시가·종가 중 낮은 값 − 저가)가 그 봉 ATR의 0.5배 이상이고 위꼬리보다 긴 봉이 "
+        "정확히 2번째 연속으로 마감 + BTC 일봉 종가가 200일 평균 위 + 코인 종가가 EMA20 위면 09시 시장가 롱(3번째 연속은 신호 아님). "
+        "손절 = 진입가 − 2 일봉 ATR, 목표 5R 뒤 3 ATR(4시간봉) 추적, 최대 30일. 5년 사전 기준을 모두 통과했지만 새 매매법이라 위험 ¼로 시작, "
+        "실전 30건 평균이 플러스면 0.5배로 승격.\n"
+        "- **⚖️ 유형별 켈리 비중(v35.2)**: 매매법마다 '평균 R ÷ R 흔들림'에 맞춰 위험 비중을 줌 — 돌파 후 되돌림 1.39배 · 박스 돌파 1.05배 · "
+        "추세 눌림목 0.93배(고정 ½ 위에 곱함). 비중은 다른 자료(Binance 현물 5년)에서 구해 Bitget에 적용(과적합 방지). 같은 낙폭에서 연수익이 "
+        "8칸(두 자료 × 두 사이클 × 전 신호·수동) 모두 높았고 별도 검토자도 같은 결과(Bitget 2024~ +149→+162%). 되돌림의 '실전 30건 전 절반'은 없앰.\n"
+        "- **🪜 간단 추천 카드(v35.3)**: 손절·진입(수량)·목표1을 가격 순서대로(진입가 대비 %·손익 금액), 그 아래 '목표1 닿으면 할 일' 한 줄과 "
+        "명목·레버리지·기한 한 줄, 주의는 짧은 표시(빨강 = 꼭 확인). 주문 순서·규칙·자세한 주의는 'ⓘ 자세히'를 눌러 보기.\n"
+        "- **📌 보유 포지션 관리(v35.3)**: 첫 화면 맨 위와 추천 화면에. 📱 카드/📋 표로 바꿔 보기 — 👉 지금 할 일(노란색 = 할 일 있음), "
+        "🛑 지금 걸어 둘 손절 주문(지금가 대비 거리), 🎯 목표1, ➕ 불타기(가격·수량), 진입→지금, 수량, ⏱ 기한.\n"
+        "- **🔄 30일 되돌림 전진 시험(v35.1)**: ETF 이후 '지난 30일과 다음 30일이 반대로 움직이는지'를 2026-11-22부터 매주 코인 10개로 기록해 "
+        "2027-06-16 이후 한 번 판정(규칙 고정). 기록·표시만, 매매에 안 씀. 펼침에서 '현황 계산'을 누르면 Bitget 일봉으로 계산.\n"
+        "- **BTC 매매 제외 이유**: 지금 3종 매매법을 BTC에도 적용해 5년 시험한 결과 BTC 거래 자체는 플러스(2021~23 +0.09R, 2024~ +0.64R)였지만 "
+        "계좌에 더하면 성장이 줄고(연 +57→+54%, +109→+93%) 2024~ 최대 낙폭이 −27.6→−35.2%로 깊어져 넣지 않음(동시 보유 자리를 차지하고 알트와 함께 움직임).\n"
+        "- **💸 펀딩 쏠림 위험 ½(v35)**: 신호 봉 마감까지 그 코인 Bitget 펀딩의 최근 3일 평균(8시간 기준으로 맞춰 연환산)이 "
+        "롱인데 +20% 초과, 숏인데 −20% 미만이면 신규 진입 위험 ½. 남들이 이미 같은 쪽에 빚을 내 몰려 있으면 털리기 쉬움. "
+        "5년 검증(v34 3종 2,297건)에서 쏠림 거래 2021~23 −0.37R · 2024~ +0.05R(쏠리지 않음 +0.47R · +0.42R), 별도 검토자 재계산도 같은 판정. "
+        "예전 '현재 펀딩 연 20% 넘으면 제외'를 이것으로 바꿈(빼는 것보다 ½이 계좌 결과가 안정적). 같이 시험한 미결제약정 급증·CPI/FOMC 24시간 전 진입은 "
+        "통과 못 해 넣지 않음.\n"
+        "- **🗓 일요일 진입(v32.1)**: 박스 돌파·돌파 후 되돌림·추세 눌림목 신호의 봉이 일요일(한국 시각)에 마감하면 위험 ½로 계산. "
+        "5년 검증에서 일요일 진입만 3자료·두 사이클 모두 거래당 손해(손절 72~76%, 다른 날 56~58%). 사용자 결정으로 적용.\n"
+        "- **🌊 시장 출렁임 위험 ½(v32.6)**: 스캔한 코인들의 4시간봉 Choppiness Index(28봉) 중앙값이 52를 넘으면 "
+        "박스 돌파·돌파 후 되돌림·추세 눌림목 신규 진입 위험 ½. 5년 3자료 교차 검증에서 같은 낙폭 연수익이 전 신호 6/6·수동 6/6 높고 "
+        "(평균 +52%p·+21%p) 무작위 대조 20번을 모두 이김. 결과를 본 뒤 고른 기간이라 사용자 결정으로 적용.\n"
+        "- **📐 FOMC 선반영 참고(v32.3)**: FOMC 발표 3일 전부터 발표 뒤 24시간까지, 발표 전 3일 알트·BTC 수익률과 "
+        "과거 경향을 보여 줘요. 5년 FOMC 40회에서 알트가 3일 오른 채 발표를 맞으면 14회 중 11회 발표 뒤 24시간 내렸고, "
+        "내린 채 맞으면 26회 중 20회 올랐어요(판단 기준 = 발표 전 마지막 09·13·17·21시 마감 봉). BTC·ETH는 약하고 CPI·실적엔 없음. "
+        "사전 기준을 다 통과한 규칙이 아니라 추천·리스크엔 반영하지 않는 참고 표시예요.\n"
+        "- **🧭 시장 국면**: BTC 일봉이 200일 평균 위·아래인지와 60일 수익률(±20%)로 나눈 4가지. 5년 검증에서 국면마다 설정을 "
+        "바꾸는 건 효과가 없어 표시만 해요(국면별 과거 성과 참고용). 예외: 🧪 빗각 지지는 사용자 결정으로 대상승일 때만.\n"
+        "- **손익비**: (목표1까지 거리) ÷ (손절까지 거리).\n"
+        "- **상태**: ✅ 진입가 근처 / ⏳ 추격 구간(대기) / ❌ 무효(손절선을 먼저 넘음) / ⌛ 놓침(목표1에 먼저 닿음). "
+        "가격만 자동 갱신하고, 신호 자체는 봉 마감 때만 새로 계산해요.\n"
+        "- **총 리스크 상한**: 보유 포지션과 새 진입을 합쳐 한꺼번에 손절돼도 이 % 이상 잃지 않도록 진입 수를 제한해요.\n"
+        "- **↔ 시장 역행**: 시장 전체 방향과 반대로 가는 코인. 개별적으로는 근거가 있지만 거시 흐름을 거스르니 비중을 작게.\n"
+        "- **레버리지 상한 가이드**: 청산가가 손절가보다 훨씬 멀리 있도록 잡은 상한(최대 10배, 격리마진 기준).\n"
+        "- **🎯 매물대 겹침 / 🩸 유동성 스윕**: 신뢰도를 높여주는 보조 근거예요."
+    )
+
+with st.expander("📝 매매 결과 기록 (서킷브레이커용)"):
+    st.caption("하루 손실 5% / 주간 10%를 넘으면 신규 추천을 자동 중단합니다. "
+               "※ Streamlit Cloud에서는 앱이 재시작되면 기록이 초기화될 수 있어요.")
+    lc1, lc2 = st.columns(2)
+    pnl = lc1.number_input("손익 (USDT, 손실은 음수)", value=0.0, step=1.0, key="pnl_in")
+    sym_in = lc2.text_input("코인 (선택)", key="pnl_sym")
+    if st.button("기록 저장"):
+        cmr.log_trade_result(float(pnl), sym_in)
+        st.success("저장했어요.")
+        st.rerun()
+
+fs = res.get("filter_stats") or {}
+if fs.get("universe"):
+    with st.expander(f"🧮 필터 통과 현황 · PC·폰 비교 ({fs.get('universe', 0)}개 → {fs.get('passed', 0)}개)"):
+        fp_ = fs.get("fingerprint") or {}
+        if fp_:
+            st.markdown("**비교용 지문** — PC와 폰 결과가 다르면 이 줄부터 같은지 보세요 (기준 봉 시각·코인 수·신호 유형·자동 방어)")
+            st.caption(f"분석 시각 {kst(res['asof_utc'])} · " + " · ".join(f"{k} {v}" for k, v in fp_.items()))
+        cs_ = fs.get("coin_status") or {}
+        if cs_:
+            q_ = st.text_input("🔍 코인 찾기 — 다른 기기에서 추천된 코인 이름을 넣으면 여기서 왜 안 나왔는지 보여줘요 (예: SOL)",
+                               key="coin_find").strip().upper().replace("/USDT", "").replace(":USDT", "")
+            if q_:
+                hits = [(s_, d_) for s_, d_ in cs_.items()
+                        if s_.split("/")[0] == q_ or d_.get("perp", "").split("/")[0] == q_]
+                if not hits:
+                    st.warning(f"{q_}: 이번 스캔 코인 목록({len(cs_)}개)에 없어요 — 거래대금 순위 밖이거나 Bitget 선물이 없는 코인이에요. "
+                               "다른 기기에서 나왔다면 그쪽 '스캔 코인 수'가 더 크거나 순위 기준이 다른 거예요(위 지문 확인).")
+                for s_, d_ in hits:
+                    live_ = [x for x in res.get("setups", []) if x.symbol == s_]
+                    st.info(f"**{s_.split('/')[0]}** · 거래대금 순위 {d_['rank']}위 · {d_['status']}"
+                            + (f" → {d_['final']}" if d_.get("final") else "")
+                            + (" · 지금 상태: " + ", ".join(" ".join(L.STATUS_INFO.get(x.live_status, ("", x.live_status)))
+                                                         for x in live_) if live_ else ""))
+        st.caption("각 조건에서 몇 개가 걸러졌는지예요. 한 조건이 거의 다 걸러내거나 아무것도 못 거르면 기준 점검이 필요해요.")
+        if fs.get("universe_diag"):
+            st.caption("스캔 대상: " + ", ".join(f"{k} {v}" for k, v in fs["universe_diag"].items()))
+        rows = sorted((fs.get("rejects") or {}).items(), key=lambda kv: -kv[1])
+        if rows:
+            st.table(pd.DataFrame([{"제외 사유": cmr.REJECT_LABELS.get(k, k), "코인 수": v} for k, v in rows]))
+
+if store["log"].strip() or store.get("live_log", "").strip():
+    with st.expander("🔍 분석 로그"):
+        st.code((store["log"] + "\n" + store.get("live_log", "")).strip(), language=None)
+
+st.caption("⚠️ 참고용 정보이며 수익을 보장하지 않습니다. 손절은 반드시 지키고, 감당 가능한 금액만 사용하세요.")
