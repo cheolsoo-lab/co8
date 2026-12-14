@@ -28,7 +28,7 @@ LEV_SET = 3   # 거래소 레버리지 설정값(격리). 실제 위험은 '명�
 import time as _time
 from pathlib import Path as _Path
 POS_FILE = _Path(__file__).with_name("my_pos.json")
-POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True, "peak": 0.0, "dep_pk": 0.0, "mmax": 3.0,   # 고점·최대 배율도 저장 (12-13: 새로 열 때마다 고점이 자본으로 초기화돼 낙폭 바닥이 안 걸리던 문제)
+POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True, "peak": 0.0, "dep_pk": 0.0, "mmax": 3.0, "dep_m": 10.0,   # 고점·최대 배율도 저장 (12-13: 새로 열 때마다 고점이 자본으로 초기화돼 낙폭 바닥이 안 걸리던 문제)
                "BTCUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},
                "ETHUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},   # 12-13: 옛 실제 포지션을 기본값에 두면 저장이 날아갔을 때 그걸로 지시함 → 비움
                "vf": {"sd": "2026-12-10", "sc": 2000.0, "nd": 0.0, "now": 0.0}}   # 실전 검증판: 시작일·그날 자본·그 뒤 입금−출금·지금 총자산(0=설정 자본)
@@ -109,6 +109,7 @@ if "POS" not in st.session_state:
     st.session_state.setdefault("peak", float(_P0.get("peak") or _P0.get("equity", 2000.0)))
     st.session_state.setdefault("dep_pk", float(_P0.get("dep_pk") or 0.0))
     st.session_state.setdefault("mmax", float(_P0.get("mmax") or 3.0))
+    st.session_state.setdefault("plan_dep", float(_P0["dep_m"]) if _P0.get("dep_m") is not None else 10.0)   # 목표 계산용 매달 입금(만원)
     _vf0 = _P0.get("vf") or POS_DEFAULT["vf"]
     try:
         st.session_state.setdefault("vf_sd", pd.Timestamp(_vf0.get("sd") or "2026-12-10").date())
@@ -119,7 +120,7 @@ if "POS" not in st.session_state:
     for _s, _v in _P0.items():
         if isinstance(_v, dict) and _s in COINS:
             st.session_state.setdefault(f"pd_{_s}", _v.get("dir", "없음")); st.session_state.setdefault(f"pq_{_s}", float(_v.get("q", 0) or 0)); st.session_state.setdefault(f"pe_{_s}", float(_v.get("e", 0) or 0))
-for _k in ("peak", "dep_pk", "mmax", "vf_sd", "vf_sc", "vf_nd", "vf_now"):   # 12-13: 그 칸이 안 그려진 실행(직접 고르기·오류) 뒤에도 값이 지워지지 않게
+for _k in ("peak", "dep_pk", "mmax", "vf_sd", "vf_sc", "vf_nd", "vf_now", "plan_dep"):   # 12-13: 그 칸이 안 그려진 실행(직접 고르기·오류) 뒤에도 값이 지워지지 않게
     if _k in st.session_state: st.session_state[_k] = st.session_state[_k]
 if not st.session_state.POS.get("_found", True):
     st.warning("저장된 내 포지션·자본을 찾지 못했습니다 (앱을 새로 올렸거나 서버가 다시 켜지면 생김). △ 설정의 자본과 △ 내 실전 포지션을 먼저 확인하세요. "
@@ -199,7 +200,7 @@ with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for
         _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
         _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
     st.caption("거래소 포지션 화면의 수량·평단 그대로 넣으면 저장됩니다(다시 들어와도 유지). 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
-_Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0),
+_Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0), "dep_m": float(st.session_state.get("plan_dep", 10.0)),
        **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
 if any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
     st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
@@ -2190,7 +2191,10 @@ with tab_gain:
                 g_med, g_low = (_ct["1년"]["med"], max(_ct["1년"]["p10"], 0.0)) if _ct else (0.4, 0.0)
             except Exception:
                 g_med, g_low = 0.4, 0.0
-            MS = SC.milestones(now_e, krw, float(s_mon), g_med, g_low)
+            _e_real = float(vf_now) if vf_now > 0 else float(equity)              # 12-14: 목표 계산은 수익판 가상 잔고가 아니라 실제 자본으로
+            _dep_m = st.number_input("목표 계산용 매달 입금 (만원)", 0.0, 10_000.0, step=5.0, key="plan_dep", help="실제로 매달 넣을 돈. 위 수익판의 매달 추가 입금(가상 기록용)과 따로")
+            _dep_u = _dep_m * 1e4 / krw
+            MS = SC.milestones(_e_real, krw, _dep_u, g_med, g_low)
             if MS:
                 now_m = pd.Timestamp.now(tz="Asia/Seoul")
                 fmt_k = lambda x: f"{x / 1e8:g}억" if x >= 1e8 else f"{x / 1e4:,.0f}만"
@@ -2206,15 +2210,25 @@ with tab_gain:
                 _year = g2.selectbox("목표 시점 (그해 12월)", [2028, 2029, 2030, 2031, 2032, 2033, 2034], index=4, key="plan_year")
                 _gk = {"1억원": 1e8, "10억원": 1e9, "50억원": 5e9}[_goal]
                 _nowk = pd.Timestamp.now(tz="Asia/Seoul"); _mo = max((int(_year) - _nowk.year) * 12 + 12 - _nowk.month, 1)
-                _ml = sorted(set([1.5, 2.0, 3.0, 4.0, 5.0] + [float(mult)]))
-                PT = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table)(str(STATE / "plan_base.json"), round(now_e, 0), float(s_mon), int(_mo), tuple(_ml), _gk / krw)
+                _ml = sorted(set([2.0, 3.0, 4.0, 6.0] + [float(mult)]))
+                _ye = tuple(k_ for k_ in range(_mo) if (_nowk.month + k_ + 1) % 12 == 0); _tx = tuple(k_ for k_ in _ye if _nowk.year + (_nowk.month + k_ + 1) // 12 - 1 >= 2029)
+                _pl = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table)
+                PT = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
+                P0 = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
+                if hasattr(PLv, "table_floor"):                                   # 실제로 쓰는 낙폭 바닥 규칙 (최대 3 = 지금 · 최대 6 = 검증 통과 뒤)
+                    _pf = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table_floor)
+                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), (3.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
+                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), (3.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
                 fk = lambda u_: (f"{u_ * krw / 1e8:,.1f}억" if u_ * krw >= 1e8 else f"{u_ * krw / 1e4:,.0f}만")
-                st.dataframe(pd.DataFrame({"배율": [("▶ " if r_["배율"] == float(mult) else "") + f"×{r_['배율']:g}" for r_ in PT],
-                                           "과거 그대로면": [f"{fk(r_['그대로']['med'])} · 달성 {r_['그대로']['p']:.0%}" for r_ in PT],
-                                           "절반만 나오면": [f"{fk(r_['절반']['med'])} · 달성 {r_['절반']['p']:.0%}" for r_ in PT],
+                _dl = f"월 {_dep_m:g}만원"
+                _bl = lambda b_: ({"바닥 3": "▶ 낙폭 바닥 최대 3 (지금 규칙)", "바닥 6": "낙폭 바닥 최대 6 (검증 통과 뒤)"}.get(b_, b_) if isinstance(b_, str) else f"고정 ×{b_:g}")
+                st.dataframe(pd.DataFrame({"배율": [_bl(r_["배율"]) for r_ in PT],
+                                           "입금 없음 · 과거 그대로": [f"달성 {q_['그대로']['p']:.0%} · {fk(q_['그대로']['med'])}" for q_ in P0],
+                                           f"{_dl} · 과거 그대로": [f"달성 {r_['그대로']['p']:.0%} · {fk(r_['그대로']['med'])}" for r_ in PT],
+                                           f"{_dl} · 절반만 나오면": [f"달성 {r_['절반']['p']:.0%} · {fk(r_['절반']['med'])}" for r_ in PT],
                                            "안 통하면": [fk(r_["없음"]["med"]) for r_ in PT],
                                            "도중 낙폭 (보통~나쁨)": [f"{r_['그대로']['dd']:.0%} ~ {r_['절반']['dd10']:.0%}" for r_ in PT]}), hide_index=True, width="stretch")
-                st.caption(f"지금 {now_e:,.0f} USDT + 매달 {s_mon:,.0f} USDT · {_mo}달 동안 · 지금 자산과 앞으로 넣을 돈을 합치면 약 {(now_e + s_mon * _mo) * krw / 1e4:,.0f}만원 · 금액은 중앙값(절반은 그보다 아래). "
+                st.caption(f"실제 자본 {_e_real:,.0f} USDT + {_dl}(≈{_dep_u:,.0f} USDT, 환율 {krw:,.0f}원) · {_mo}달 동안 · 넣을 돈 합계 약 {_dep_m * _mo:,.0f}만원 · 2029년부터 연 이익 중 250만원 넘는 몫 22% 세금 반영 · 금액은 중앙값(절반은 그보다 아래). 배율 고정 기준(낙폭 바닥 규칙은 배율을 낮춰 실제는 이보다 조금 낮음). "
                            "'과거 그대로' = 비트겟 2022-08~ 검증 성적이 계속됨(가장 낙관적), '절반' = 평균 수익이 절반(검증 성적은 보통 실전에서 깎임), '안 통하면' = 우위 없음. "
                            "낙폭은 월말 기준이라 실제 도중엔 더 깊을 수 있음. 배율을 올리면 목표 확률과 낙폭이 함께 커지고, 안 통하는 세계에서는 더 빨리 잃습니다.")
             except Exception as e_:
