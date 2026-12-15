@@ -14,7 +14,7 @@ if not hasattr(RL, "triggers"):   # 파일 일부만 바뀐 경우 안내
     st.stop()
 
 st.set_page_config(page_title="△", layout="wide", initial_sidebar_state="collapsed")
-st.markdown("<style>.block-container{padding-top:1rem;padding-bottom:3rem;max-width:1000px}"
+st.markdown("<style>.block-container{padding-top:3.5rem;padding-bottom:3rem;max-width:1000px}"
             "[data-testid=stMetricValue]{font-size:1.3rem}</style>", unsafe_allow_html=True)
 
 COINS = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
@@ -133,6 +133,7 @@ if "POS" not in st.session_state:
             st.session_state.setdefault(f"pd_{_s}", _v.get("dir", "없음")); st.session_state.setdefault(f"pq_{_s}", float(_v.get("q", 0) or 0)); st.session_state.setdefault(f"pe_{_s}", float(_v.get("e", 0) or 0))
 for _k in ("peak", "dep_pk", "mmax", "vf_sd", "vf_sc", "vf_nd", "vf_now", "plan_dep"):   # 12-13: 그 칸이 안 그려진 실행(직접 고르기·오류) 뒤에도 값이 지워지지 않게
     if _k in st.session_state: st.session_state[_k] = st.session_state[_k]
+_hdr0 = st.container()                                    # 12-15: 제목·안내를 맨 위에 두고 △ 설정·내 포지션은 그 아래(탭 바로 위)로 — 맨 위 칸이 화면에서 가려지던 문제
 if st.session_state.get("_nf"):
     _P0w = st.session_state.POS
     st.warning(("저장된 내 포지션·자본을 찾지 못했습니다 (앱을 새로 올렸거나 서버가 다시 켜지면 생김)." if not _P0w.get("_found")
@@ -443,7 +444,7 @@ def render_journal(box=None):
             st.caption(f"누적 손익 {j['pnl_usdt'].sum():+,.2f} USDT · 기록 {len(j)}건")
 
 
-st.title("△")
+_hdr0.title("△")
 if SWING:
     st.caption("스윙 모드: 하루 한 번(일봉 마감 새벽 01시 KST, 아침에 확인하면 됨) → 비중이 바뀌었을 때만 조정. 숏은 하지 않음. 수익을 보장하지 않습니다.")
     for sym, nm in COINS.items():
@@ -484,7 +485,7 @@ if SWING:
     render_journal()
     st.stop()
 
-st.caption("4시간 마감(01·05·09·13·17·21시) 뒤 확인 · 마감가로만 실행 (봉 중간 즉시 실행은 11년 검증에서 손해) · 같은 방향이면 목표와 30% 미만 차이는 그대로 · 수익 보장 없음")
+_hdr0.caption("4시간 마감(01·05·09·13·17·21시) 뒤 확인 · 마감가로만 실행 (봉 중간 즉시 실행은 11년 검증에서 손해) · 같은 방향이면 목표와 30% 미만 차이는 그대로 · 수익 보장 없음")
 
 def f53_txt(f, sym):
     """5파·3파 판별 한 줄 (wave_live.fate53, 종가 기준)."""
