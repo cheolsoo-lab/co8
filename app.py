@@ -31,7 +31,8 @@ POS_FILE = _Path(__file__).with_name("my_pos.json")
 POS_DEFAULT = {"ts": 0.0, "equity": 2000.0, "on": True, "peak": 0.0, "dep_pk": 0.0, "mmax": 3.0, "dep_m": 10.0, "eq_ts": 0.0,   # 고점·최대 배율도 저장 (12-13: 새로 열 때마다 고점이 자본으로 초기화돼 낙폭 바닥이 안 걸리던 문제)
                "BTCUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},
                "ETHUSDT": {"dir": "없음", "q": 0.0, "e": 0.0},   # 12-13: 옛 실제 포지션을 기본값에 두면 저장이 날아갔을 때 그걸로 지시함 → 비움
-               "vf": {"sd": "2026-12-10", "sc": 2000.0, "nd": 0.0, "now": 0.0}}   # 실전 검증판: 시작일·그날 자본·그 뒤 입금−출금·지금 총자산(0=설정 자본)
+               "vf": {"sd": "2026-12-10", "sc": 2000.0, "nd": 0.0, "now": 0.0},
+               "log": []}   # 12-16: 내 체결 기록 (포지션을 바꿀 때마다 자동) — Gist·파일에만, 주소에는 안 넣음   # 실전 검증판: 시작일·그날 자본·그 뒤 입금−출금·지금 총자산(0=설정 자본)
 
 
 def _gist():
@@ -93,10 +94,31 @@ def _pos_load() -> dict:
     return s
 
 
+def _merge_log(*logs):
+    """기록 합치기: (처음 시각, 코인)이 같으면 앞에 준 것(지금 화면 값)이 이김 · 최근 200줄."""
+    d = {}
+    for lg in reversed(logs):
+        for x_ in (lg or []):
+            if isinstance(x_, dict):
+                try: d[(round(float(x_.get("t", 0)), 3), x_.get("s"))] = x_
+                except Exception: pass
+    return sorted(d.values(), key=lambda x_: float(x_.get("t", 0)))[-200:]
+
+
 def _pos_save(s: dict) -> dict:
     s = {k_: v_ for k_, v_ in s.items() if not k_.startswith("_")}; s["ts"] = _time.time()
+    _g_ok, _g = True, None                                   # 12-16: 기록은 저장할 때마다 Gist·파일 것과 합침 (서버 재시작·두 화면에서 덮어써 지워지지 않게)
     try:
-        _gist_write(s)
+        _g = _gist_read()
+    except Exception:
+        _g_ok = False
+    try:
+        _f = json.loads(POS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        _f = None
+    s["log"] = _merge_log(s.get("log"), (_g or {}).get("log") if isinstance(_g, dict) else None, (_f or {}).get("log") if isinstance(_f, dict) else None)
+    try:
+        if _g_ok: _gist_write(s)                               # Gist를 못 읽었으면 이번엔 쓰지 않음 (빈 기록으로 덮지 않게)
     except Exception:
         pass
     try:
@@ -104,7 +126,7 @@ def _pos_save(s: dict) -> dict:
     except Exception:
         pass
     try:
-        st.query_params["pos"] = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+        st.query_params["pos"] = json.dumps({k_: v_ for k_, v_ in s.items() if k_ != "log"}, ensure_ascii=False, separators=(",", ":"))   # 기록은 주소가 너무 길어져서 뺌
     except Exception:
         pass
     return s
@@ -141,9 +163,10 @@ if st.session_state.get("_nf"):
                + " **바로 아래 접힌 '△ 설정'의 자본과 '△ 내 실전 포지션'을 비트겟과 맞춘 뒤 아래 버튼**을 누르세요. 누르기 전엔 주문 지시를 '보류'로 둡니다. "
                "계속 유지하려면 Streamlit Secrets에 GIST_TOKEN·GIST_ID를 넣으세요.")
     if st.button("비트겟과 맞췄음 — 이 값으로 시작", key="nf_ok"):
-        st.session_state["_nf"] = False; st.rerun()
+        st.session_state["_nf"] = False; st.session_state["_log_src"] = "맞춤"; st.rerun()   # 12-16: 맞춤은 체결이 아니라 기록 통계에서 뺌
 _pend = st.session_state.pop("_pos_pending", None)       # '카드대로 체결함' 누른 뒤 다음 실행에서 입력칸에 반영
 if _pend:
+    st.session_state["_log_src"] = "체결함"
     for _s, _v in _pend.items():
         st.session_state[f"pd_{_s}"] = _v["dir"]; st.session_state[f"pq_{_s}"] = float(_v["q"]); st.session_state[f"pe_{_s}"] = float(_v["e"])
 
@@ -222,6 +245,23 @@ with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for
 _Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0), "dep_m": float(st.session_state.get("plan_dep", 10.0)),
        **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
 _Pn["eq_ts"] = _time.time() if (_cap_ok or float(st.session_state.POS.get("equity", -1)) != float(equity)) else float(st.session_state.POS.get("eq_ts") or 0.0)   # 자본 마지막으로 고친 때 (0 = 기록 없음)
+_old = st.session_state.POS
+_key = lambda d_: (d_.get("dir"), round(float(d_.get("q", 0) or 0), 6), round(float(d_.get("e", 0) or 0), 4)) if isinstance(d_, dict) else None
+_chg = [s_ for s_ in COINS if _key(_old.get(s_)) is not None and _key(_old.get(s_)) != _key(_Pn[s_])]
+if _chg and not st.session_state.get("_nf"):                   # 12-16: 포지션을 바꿀 때마다 자동 기록 (직접 입력은 2분 안 연속 수정을 한 줄로)
+    _src = st.session_state.pop("_log_src", "직접 입력"); _lg = [dict(x_) for x_ in (_old.get("log") or []) if isinstance(x_, dict)][-199:]; _tn = _time.time()
+    for s_ in _chg:
+        _o, _n = _old.get(s_) or {}, _Pn[s_]
+        _sx = "평단 수정" if (_src == "직접 입력" and _o.get("dir") == _n["dir"] and abs(float(_o.get("q", 0) or 0) - _n["q"]) < 1e-12) else _src
+        _last = _lg[-1] if _lg else None
+        if _sx in ("직접 입력", "평단 수정") and _last and _last.get("s") == s_ and _last.get("src") in ("직접 입력", "평단 수정") and _tn - float(_last.get("t2", _last.get("t", 0))) < 120:
+            _last["to"] = _n; _last["t2"] = _tn                    # 2분 안 연속 수정은 한 줄 (처음 시각 t는 그대로 → 저장 때 합치기 열쇠)
+            _last["del"] = _key(_last.get("from")) == _key(_n)        # 고쳤다가 되돌렸으면 지운 줄로 표시
+        else:
+            _lg.append({"t": _tn, "t2": _tn, "s": s_, "from": _o, "to": _n, "src": _sx})
+    _Pn["log"] = _lg
+else:
+    st.session_state.pop("_log_src", None)
 if not st.session_state.get("_nf") and any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
     st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
 MY = {}
@@ -1074,16 +1114,69 @@ with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대�
 - 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
 """)
 
+with tab_info.expander("△ 기준 관리 — 언제·무엇을 바꾸나 · 경보 단계 · 자동 기록 (12-16)", expanded=False):
+    st.markdown("""
+**① 설정을 얼마나 자주 다시 고르나** (설정 54개 = 파동·완충·추적 거리·호흡 비중 · 2018~2026 걷기 시험 · 같은 위험 · 배율 3)
+
+| 고르는 방식 | 연수익 | 샤프 | 설정 바뀐 횟수 |
+|---|---|---|---|
+| 2017년 말에 한 번 고르고 고정 | +130% | 1.48 | 0 |
+| 매달 · 지난 1년 성적 1등 | +136% | 1.49 | 58 |
+| 매달 · 지난 2년 1등 | +152% | 1.60 | 32 |
+| **분기마다 · 지난 전체 1등** | **+151%** | **1.62** | **7** |
+| 매달 · 지난 전체 1등 | +156% | 1.64 | 9 |
+| 1년마다 · 지난 전체 1등 | +150% | 1.62 | 2 |
+| (참고) 지금 설정 — 2026년에 사후로 고른 값 | +154% | 1.67 | 0 |
+
+- **자료가 쌓일수록 다시 고르는 건 도움** (한 번 고정 대비 연 +20%p 안팎 — 후보 54개 자체를 전체 기간을 보고 만들었고, '한 번 고정'은 1.5년 자료로 고른 것이라 상한으로 읽기). 단 **최근 1년만 보고 고르면 거의 효과 없고** 설정만 자주 바뀜 → 항상 **전체 기간**으로 판단.
+- 주기는 매달·분기·1년이 비슷 → **분기마다(3·6·9·12월)** 로 충분.
+
+**② 무엇을 바꾸나 — 설정값은 시기마다 1등이 바뀜**
+- 2년 구간 5개의 1등 설정이 매번 다르고, 구간끼리 순위 상관 +0.17. 지금 설정은 구간별 6~40등이지만 1등과 샤프 차이 0.05~0.23뿐.
+- 설정값 하나하나의 영향(나머지 평균)도 작음: 파동 1.93↔1.98 · 완충 1.95~1.98 · 추적 거리 1.95~1.97 · 호흡 비중 1.90~2.01.
+- → 숫자 미세 조정으로 얻을 것은 적고, 잡음을 쫓기 쉬움. 바꿀 때는 앞(~2021)·뒤(2022~) 둘 다 나아지고 다중 검정·교차 검토를 통과한 것만.
+- 수익을 가장 크게 바꾸는 건 설정이 아니라 **배율(검증판 통과 → 5) · 체결(지정가·제때) · 자본 갱신 · 입금**.
+
+**③ 경보 단계 — 오경보와 감지 시간** (지금 앱 손익을 30일 덩어리로 섞은 경로 · 처음 2년은 우위 그대로, 그 뒤 우위가 줄어든 세계)
+
+| 단계 | 조건 | 우위 그대로일 때 1년 안 오경보 | 우위가 사라지면 걸리는 시간 (중앙) | 할 일 |
+|---|---|---|---|---|
+| 주의 | 90일 11년 하위 10% 또는 낙폭 하위 5% | 91~97% (매년 옴) | 1달 | 없음 |
+| 점검 | 90일 하위 2.5% 그리고 180일 하위 10% | 37~54% (11년 중 4개 해) | 2.9~3.4달 (절반이면 5~6.5달) | 재검증 앞당김 |
+| 경고 | 180일 −20% 아래 | 21~36% (11년 중 2022년) | 4.3~4.9달 (절반이면 8~9달) | 최대 배율 3으로 · 재검증 통과 전 올리지 않음 |
+
+- 오경보 범위: 앞 숫자 = 11년 손익으로 섞은 세계, 뒤 숫자 = 2022년 뒤 손익(샤프 1.7)으로 섞은 세계 — 11년 백테스트는 사후에 고른 설정이라 실전 오경보는 뒤 숫자 쪽에 가까울 것.
+- '우위 0' 세계는 배율 3에서 비용·펀딩으로 연 −15% 안팎 지는 세계 기준.
+- 우위가 완전히 사라져도 알아채는 데 몇 달이 걸림 → 그 사이 손실은 **낙폭 바닥 규칙**(계좌 낙폭이 커지면 배율 자동 축소)이 막음.
+- 경보가 떠도 기준은 바로 바꾸지 않음 — 우위가 그대로인 세계에서도 자주 뜨기 때문. 바꾸는 건 재검증 통과 대안이 있을 때만.
+- 1년 손실 규칙은 오경보 14%로 더 조용하지만 앱 시세가 약 266일치라 지금은 180일 규칙을 씀.
+
+**④ 자동 기록 (△ 내 수익 탭)**
+- **앱 추천 기록**: 최근 90일 앱 거래(방향·시작/끝·손익·크기)를 시세에서 매번 다시 계산 — 저장이 필요 없음.
+- **내 체결 기록**: '카드대로 체결함'이나 '내 실전 포지션'을 고칠 때마다 시각·전후 포지션을 저장 → 그때 앱 방향과 일치 여부·마감 뒤 걸린 시간을 보여 줌 ('비트겟과 맞췄음'·평단만 고친 줄은 통계에서 뺌). 저장할 때 Gist·파일에 있던 기록과 합쳐서 지워지지 않게 함. Gist를 설정해야 앱이 다시 켜져도 남음.
+- **변경 기록**: 설정을 바꾸거나 검토한 날·내용·근거 (아래 펼침) — 기준 점검판이 마지막 변경일을 보여 줌.
+- **손익 흔들림**: 30일 연환산 변동성(배율 3) 11년 중앙 42% · 상위 10% 79% · 상위 2.5% 124% → 넘으면 점검판에 표시.
+""")
+
+with tab_info.expander("△ 변경 기록 — 설정을 바꾸거나 검토한 날", expanded=False):
+    try:
+        with open(STATE / "changes.json", encoding="utf-8") as _fh:
+            _chg_df = pd.DataFrame([c_ for c_ in json.load(_fh) if isinstance(c_, dict)])
+        _chg_df = _chg_df.rename(columns={"date": "날짜", "kind": "종류", "what": "내용", "before": "전", "after": "뒤", "evidence": "근거"}).sort_values("날짜", ascending=False)
+        st.dataframe(_chg_df, hide_index=True, width="stretch")
+    except Exception:
+        st.caption("state/changes.json이 없습니다.")
+
 with tab_info.expander("△ 판단 기준 체계 — 맞히기·손실 제한·이익 키우기·기준 유지/변경 (12-16)", expanded=False):
     st.markdown("""
 | 단계 | 앱에서 하는 일 | 근거 |
 |---|---|---|
 | ① 방향 맞히기 | 7~90일 추세 5개 + 4시간 호흡 → 큰 흐름 정렬 · 파동 | 적중률은 51~54%가 한계 (변동성 2배 이상이면 50%) — 지표 조합 54개·짝 120개도 못 넘음 |
-| ② 틀렸을 때 손실 작게 | 신호가 뒤집히면 바로 반대로 · 변동성이 크면 크기 자동 축소 · 계좌 낙폭이 크면 배율 축소(낙폭 바닥) | 거래당 평균 손실 −0.8% (배율 3) · 최대 −8.1% |
-| ③ 맞았을 때 이익 크게 | 추세가 확인될수록 신호가 커짐 · 이익은 2ATR 되돌림까지 들고 감, 그때 절반만 익절 | 평균 이익 +4.1% · 최대 +74% · 상위 10% 거래가 총이익의 133% |
-| ④ 기준을 계속 쓸지 | △ 내 수익의 기준 점검판: 최근 90·180일 앱 기록을 11년 분포와 비교 → 정상·주의·점검 | 바꾸는 규칙을 미리 정해 둠 (아래) |
+| ② 틀렸을 때 손실 작게 | 신호가 뒤집히면 바로 반대로 · 변동성이 크면 크기 자동 축소 · 계좌 낙폭이 크면 배율 축소(낙폭 바닥) | 거래당 평균 손실 −0.8% (배율 3) · 최대 −8.2% |
+| ③ 맞았을 때 이익 크게 | 추세가 확인될수록 신호가 커짐 · 이익은 2ATR 되돌림까지 들고 감, 그때 절반만 익절 | 평균 이익 +4.5% · 최대 +74% · 상위 10% 거래가 총이익의 133% |
+| ④ 기준을 계속 쓸지 | △ 내 수익의 기준 점검판: 최근 90·180일 앱 기록을 11년 분포와 비교 → 정상·주의·점검·경고 | 바꾸는 규칙을 미리 정해 둠 (아래) |
 
-- **승률 36%인데 버는 이유**: 손익비 5배 (이익합 ÷ 손실합 2.76). '적중률 올리기'를 겨냥한 규칙은 대개 손익비를 깎음 — 3ATR 목표 익절은 승률 36→38%지만 손익비 5.0→3.8배로 연 −3.0%p · −1ATR 손절은 손익비 6.7배지만 승률 27%로 연 −11.4%p.
+- **승률 33%인데 버는 이유**: 손익비 5.6배 (11년 거래 1,392번 · 이익합 ÷ 손실합 2.78). '적중률 올리기'를 겨냥한 규칙은 대개 손익비를 깎음 — 3ATR 목표 익절은 승률 33→36%지만 손익비 5.6→4.2배로 연 −3.0%p · −1ATR 손절은 손익비 6.5배지만 승률 29%로 연 −11.4%p.
 - **기준 바꾸는 규칙**: ① 몇 주·몇 달 손실로는 바꾸지 않음 (90일 손실 구간은 11년 중 14%) ② 분기마다 한 번 재검증 ③ 2021년까지·2022년 뒤 둘 다 나아야 하고, 11년 중 7년 이상 이기고, 여러 후보를 함께 본 다중 검정과 교차 검토를 통과할 때만 채택 ④ 체결 문제(실전 검증판)와 시장 우위 문제(기준 점검판)를 따로 봄.
 - **부진 뒤 성적 (11년)**: 90일 기록이 하위 10%였던 뒤 180일 중앙 +104%, 플러스 88% · 하위 2.5% 뒤 +139%, 플러스 89% — 부진할 때 기준을 버리면 그 뒤 회복을 놓치기 쉬움.
 """)
@@ -2368,7 +2461,7 @@ with tab_gain:
     vf_nd = _v[2].number_input("그 뒤 입금−출금 (USDT)", -10_000_000.0, 10_000_000.0, step=10.0, key="vf_nd", help="출금은 빼서 넣기 (예: 500 넣고 200 뺐으면 300)")
     vf_now = _v[3].number_input("지금 비트겟 총자산 (USDT)", 0.0, 10_000_000.0, step=10.0, key="vf_now", help="미실현 손익 포함 총자산. 0이면 △ 설정의 '선물 계좌 자본'을 씀")
     _vfn = {"sd": str(vf_sd), "sc": float(vf_sc), "nd": float(vf_nd), "now": float(vf_now)}
-    if st.session_state.POS.get("vf") != _vfn: st.session_state.POS = _pos_save({**st.session_state.POS, "vf": _vfn})
+    if st.session_state.POS.get("vf") != _vfn and not st.session_state.get("_nf"): st.session_state.POS = _pos_save({**st.session_state.POS, "vf": _vfn})
     try:
         import score_live as SC
         _flags = (MTF, WAVE, FLOW, TRAIL, EXCH)
@@ -2400,50 +2493,130 @@ with tab_gain:
             st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{'#f1f7f3' if _vd.startswith('통과') else '#f8fafc'};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_vd}</b></div>", unsafe_allow_html=True)
             st.caption("같은 기간·같은 시장이라 시장 운은 빠지고 '체결 차이'(수수료·늦음·수량)만 남아 두 달이면 판단 가능 — 앞으로 시장 우위가 약해지는지는 이걸로 알 수 없음. "
                        f"앱 기록 = 시작일 자본으로 카드대로(배율 {VF_M:g}·지정가·소수점 수량, 30% 허용 폭·¼ 바닥은 빼고 계산). 중간 입금은 수익에서 빼고 기간 절반만 반영. 앱 수익이 작을 땐 실전도 이익이고 차이 −3%p 안이면 기준 안. 낙폭으로 배율이 3보다 낮았던 기간이 길면 실전이 낮게 나옴.")
-        # ── △ 기준 점검판 (12-16): 판단 기준(앱 규칙)을 계속 쓸지 — 최근 90·180일 앱 기록(배율 3)을 11년 분포와 비교 · 바꾸는 규칙은 미리 정해 둠 ──
+        # ── △ 기준 점검판 (12-16 v2): 앱 기록(배율 3)을 11년 분포와 비교 → 정상·주의·점검·경고 4단계 + 손익 흔들림 · 정기 재검증일 · 마지막 변경
+        #    단계 기준은 research/gov_alarm*.py: 우위가 그대로인 세계의 오경보와 우위가 사라진 세계의 감지 시간으로 정함
         try:
             with open(STATE / "health_ref.json", encoding="utf-8") as _fh:
                 _HR = json.load(_fh)
         except Exception:
             _HR = None
-        if _HR and len(P_) == 2:
-            _nu = pd.Timestamp.now(tz="UTC")
-
-            def _rec(days):
-                cv_, _ = _sim(P_, _nu - pd.Timedelta(days=days), 10000.0, 0.0, 3.0)
-                if cv_.empty or (cv_.index[-1] - cv_.index[0]).days < days * 0.9:
-                    return None, None
-                return float(cv_.iloc[-1]) / 10000.0 - 1, float((cv_ / cv_.cummax() - 1).min())
-
-            def _where(r, q):
-                for k, lab in (("p2.5", "하위 2.5% 안"), ("p5", "하위 5% 안"), ("p10", "하위 10% 안"), ("p25", "하위 25% 안"), ("p50", "중간 아래"), ("p75", "중간 위"), ("p90", "상위 25% 안")):
-                    if r <= q[k]: return lab
-                return "상위 10% 안"
-            _r90, _d90 = _rec(90); _r180, _ = _rec(180)
-            st.markdown("**△ 기준 점검판 — 앱 판단 기준을 계속 쓸지** (최근 앱 기록 · 배율 3 · 지정가 ↔ 2016~2026 같은 길이 구간)")
-            if _r90 is None:
-                st.caption("시세 자료가 90일보다 짧아 아직 판정하지 않습니다.")
-            else:
-                _q90, _q180, _qd = _HR["w90"]["ret"], _HR["w180"]["ret"], _HR["w90"]["dd"]
-                h1, h2, h3 = st.columns(3)
-                h1.metric("최근 90일 앱 기록", f"{_r90:+.1%}", f"11년 중 {_where(_r90, _q90)} · 중앙 {_q90['p50']:+.0%}", delta_color="off")
-                h2.metric("최근 180일 앱 기록", "—" if _r180 is None else f"{_r180:+.1%}", "자료 부족" if _r180 is None else f"11년 중 {_where(_r180, _q180)} · 중앙 {_q180['p50']:+.0%}", delta_color="off")
-                h3.metric("90일 안 최대 낙폭", f"{_d90:.0%}", f"11년 하위 5% {_qd['p5']:.0%} · 중앙 {_qd['p50']:.0%}", delta_color="off")
-                _bad2 = _r90 <= _q90["p2.5"] and (_r180 is not None and _r180 <= _q180["p10"])
-                _bad1 = _r90 <= _q90["p10"] or _d90 <= _qd["p5"]
-                if _bad2:
-                    _hv, _hc = (f"점검 — 11년 중 가장 나쁜 2.5% 수준이 반년 이어짐 → 다음 분기 재검증을 앞당김 (최근 자료를 더해 같은 시험 · 통과한 대안이 없으면 유지). "
-                                f"배율은 낙폭 바닥 규칙이 이미 낮추는 중 · 과거 이 정도 뒤 180일 중앙 {_HR['w90']['after_bad2_med180']:+.0%} (플러스 {_HR['w90']['after_bad2_pos180']:.0%})"), "#fdf2f2"
-                elif _bad1:
-                    _hv, _hc = (f"주의 — 10번 중 1번 오는 부진 구간. 기준은 그대로, 바꾸지 않음 · "
-                                f"과거 이런 90일 뒤 180일 중앙 {_HR['w90']['after_bad10_med180']:+.0%} (플러스 {_HR['w90']['after_bad10_pos180']:.0%})"), "#fffbeb"
+        try:
+            with open(STATE / "changes.json", encoding="utf-8") as _fh:
+                _CHG = [c_ for c_ in json.load(_fh) if isinstance(c_, dict)]
+        except Exception:
+            _CHG = []
+        try:
+            if _HR and len(P_) == 2:
+                _nu = pd.Timestamp.now(tz="UTC")
+                P_h = {COINS[s_]: load_pos(s_, str(rows[s_][0].index[-1]), (MTF, WAVE, False, TRAIL, EXCH)) for s_ in COINS if s_ in rows}   # 기준값(11년)이 흐름 주머니를 뺀 값이라 같게 맞춤
+                _cvh, _ = _sim(P_h, _nu - pd.Timedelta(days=250), 10000.0, 0.0, 3.0)
+                st.markdown("**△ 기준 점검판 — 앱 판단 기준을 계속 쓸지** (앱 기록 · 배율 3 · 지정가 ↔ 2016~2026 같은 길이 구간)")
+                _cd = _cvh.resample("1D").last().dropna() if not _cvh.empty else _cvh
+                if len(_cd) < 95:
+                    st.caption("시세 자료가 90일보다 짧아 아직 판정하지 않습니다.")
                 else:
-                    _hv, _hc = "정상 — 11년 범위 안. 기준 그대로", "#f1f7f3"
-                st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{_hc};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_hv}</b></div>", unsafe_allow_html=True)
-                _T = _HR.get("trades", {})
-                st.caption("바꾸는 규칙 (미리 정함): ① 몇 주·몇 달 손실로는 바꾸지 않음 — 90일 손실은 11년 중 14%의 구간에서 있었음 ② 재검증은 분기마다 한 번(3·6·9·12월) ③ 새 기준은 2021년까지·2022년 뒤 둘 다 나아야 하고, 11년 중 7년 이상 이기고, 여러 후보를 함께 본 다중 검정과 따로 교차 검토를 통과할 때만 채택 ④ 체결 문제는 위 실전 검증판, 시장 우위 문제는 이 점검판으로 따로 봄. "
-                           + (f"손실 적게·이익 크게 (11년 거래 {_T['n']:,}번, 배율 3): 승률 {_T['win']:.0%} · 평균 이익 {_T['avg_w']:+.1%} / 평균 손실 {_T['avg_l']:+.1%} (손익비 {_T['payoff']:.1f}배) · 최대 손실 {_T['max_l']:+.1%} / 최대 이익 {_T['max_w']:+.0%}. " if _T else "")
-                           + f"기준값: {_HR.get('source', '')}.")
+                    def _win(days):
+                        if (_cd.index[-1] - _cd.index[0]).days < days: return None
+                        return float(_cd.iloc[-1] / _cd[_cd.index <= _cd.index[-1] - pd.Timedelta(days=days)].iloc[-1] - 1)
+
+                    def _where(r, q):
+                        for k, lab in (("p2.5", "하위 2.5% 안"), ("p5", "하위 5% 안"), ("p10", "하위 10% 안"), ("p25", "하위 25% 안"), ("p50", "중간 아래"), ("p75", "중간 위"), ("p90", "상위 25% 안")):
+                            if r <= q[k]: return lab
+                        return "상위 10% 안"
+                    _r90, _r180 = _win(90), _win(180)
+                    _c90 = _cd[_cd.index > _cd.index[-1] - pd.Timedelta(days=90)]; _d90 = float((_c90 / _c90.cummax() - 1).min())
+                    _v30 = float(np.log(_cd).diff().iloc[-30:].std() * np.sqrt(365))
+                    _q90, _q180, _qd, _qv = _HR["w90"]["ret"], _HR["w180"]["ret"], _HR["w90"]["dd"], _HR.get("vol30", {})
+                    h1, h2, h3, h4 = st.columns(4)
+                    h1.metric("최근 90일", f"{_r90:+.1%}", f"11년 중 {_where(_r90, _q90)}", delta_color="off")
+                    h2.metric("최근 180일", "—" if _r180 is None else f"{_r180:+.1%}", "자료 부족" if _r180 is None else f"11년 중 {_where(_r180, _q180)}", delta_color="off")
+                    h3.metric("90일 안 최대 낙폭", f"{_d90:.0%}", f"11년 하위 5% {_qd['p5']:.0%}", delta_color="off")
+                    h4.metric("30일 손익 흔들림", f"{_v30:.0%}", (f"11년 중앙 {_qv['p50']:.0%} · 상위 10% {_qv['p90']:.0%}" if _qv else "연환산"), delta_color="off")
+                    if _r180 is not None and _r180 <= -0.20:
+                        _hv, _hc = "경고 — 반년 −20% 아래 (11년 중 2022년에만). 최대 배율을 3으로 되돌리고 재검증 결과가 나올 때까지 올리지 않음 · 기준 변경도 재검증 통과 뒤에만", "#fdf2f2"
+                    elif _r90 <= _q90["p2.5"] and _r180 is not None and _r180 <= _q180["p10"]:
+                        _hv, _hc = "점검 — 정기 재검증을 앞당김 (11년 중 4개 해에 있었음 · 기준은 재검증 통과 대안이 있을 때만 바꿈)", "#fff7ed"
+                    elif _r90 <= _q90["p10"] or _d90 <= _qd["p5"]:
+                        _hv, _hc = (f"주의 — 매년 한 번쯤 오는 부진 (11년 모든 해에 있었음) · 할 일 없음 · 과거 이런 90일 뒤 180일 중앙 {_HR['w90']['after_bad10_med180']:+.0%} (플러스 {_HR['w90']['after_bad10_pos180']:.0%})"), "#fffbeb"
+                    else:
+                        _hv, _hc = "정상 — 11년 범위 안 · 기준 그대로", "#f1f7f3"
+                    if _qv and _v30 >= _qv["p97.5"]:
+                        _hv += f" │ 손익 흔들림 11년 상위 2.5% ({_v30:.0%}) — 낙폭 바닥 규칙이 배율을 낮추는지 확인"
+                    elif _qv and _v30 >= _qv["p90"]:
+                        _hv += f" │ 손익 흔들림 큼 (11년 상위 10%)"
+                    st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{_hc};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_hv}</b></div>", unsafe_allow_html=True)
+                    _td = pd.Timestamp.now(tz="Asia/Seoul").normalize().tz_localize(None)
+                    _nq = min(pd.Timestamp(y_, m_, 1) for y_ in (_td.year, _td.year + 1) for m_ in (3, 6, 9, 12) if pd.Timestamp(y_, m_, 1) >= _td)
+                    _lc = max((c_ for c_ in _CHG if c_.get("kind") == "변경"), key=lambda c_: c_.get("date", ""), default=None)
+                    _T = _HR.get("trades", {})
+                    st.caption(f"다음 정기 재검증 {_nq:%Y-%m-%d} (정기일 3·6·9·12월 1일)"
+                               + (f" · 마지막 설정 변경 {str(_lc.get('date', ''))[5:]} ({_lc.get('what', '')}: {_lc.get('before', '')} → {_lc.get('after', '')}) — 앱 기록은 지금 설정으로 과거까지 다시 계산한 값" if _lc else "")
+                               + " · 단계 기준: 주의 = 90일 11년 하위 10% 또는 낙폭 하위 5% / 점검 = 90일 하위 2.5% 그리고 180일 하위 10% (우위가 그대로여도 1년에 37% 확률로 뜸, 우위가 사라지면 중앙 3.4달 만에 뜸) / 경고 = 180일 −20% 아래 (오경보 1년에 21%, 우위가 사라지면 중앙 4.9달)"
+                               + (f" · 11년 거래 {_T['n']:,}번: 승률 {_T['win']:.0%} · 평균 이익 {_T['avg_w']:+.1%} / 손실 {_T['avg_l']:+.1%} (손익비 {_T['payoff']:.1f}배)" if _T else "") + f" · 기준값: {_HR.get('source', '')}")
+
+                # ── △ 앱 추천 기록 (자동, 12-16): 지금 설정으로 다시 계산한 최근 90일 거래 — 저장 없이 시세에서 매번 다시 만듦
+                with st.expander("△ 앱 추천 기록 — 자동 (최근 90일 · 배율 3 · 비용 전)", expanded=False):
+                    _tr = []
+                    for s_, nm_ in COINS.items():
+                        if nm_ not in P_: continue
+                        d_ = P_[nm_]; c_ = d_["close"].to_numpy(float); p_ = d_["p"].to_numpy(float); ix = d_.index; sgn = np.sign(p_)
+                        k0 = int((ix < _nu - pd.Timedelta(days=90)).sum())          # searchsorted는 시각 단위(ms/ns)가 다르면 오류
+                        k = max(k0, 1)
+                        while k < len(p_):
+                            if sgn[k] != 0 and (sgn[k] != sgn[k - 1] or k == k0):
+                                j = k
+                                while j + 1 < len(p_) and sgn[j + 1] == sgn[k]: j += 1
+                                end = j + 1 if j + 1 < len(p_) else None
+                                pnl = float(np.sum(p_[k:(end if end else len(p_) - 1)] * np.diff(c_[k:(end if end else len(p_) - 1) + 1]) / c_[k:(end if end else len(p_) - 1)]) * 1.5)
+                                _tr.append({"_t": ix[k], "코인": nm_, "방향": "롱" if sgn[k] > 0 else "숏", "시작 (마감)": (ix[k] + pd.Timedelta(hours=4)).tz_convert("Asia/Seoul").strftime("%m-%d %H시") + (" (이전부터)" if (k == k0 and k0 > 0 and sgn[k0 - 1] == sgn[k]) else ""),
+                                            "시작가": round(float(c_[k]), 2), "끝 (마감)": "진행 중" if end is None else (ix[end] + pd.Timedelta(hours=4)).tz_convert("Asia/Seoul").strftime("%m-%d %H시"),
+                                            "끝가": round(float(c_[end if end else -1]), 2), "일수": round(((end if end else len(p_) - 1) - k) / 6, 1),
+                                            "최대 크기 (자본 대비)": f"{np.max(np.abs(p_[k:j + 1])) * 1.5:.0%}", "손익 (자본 대비)": pnl})
+                                k = j + 1
+                            else:
+                                k += 1
+                    if not _tr:
+                        st.caption("최근 90일 거래가 없습니다.")
+                    else:
+                        _tf = pd.DataFrame(_tr).sort_values("_t", ascending=False).drop(columns="_t")
+                        _done = _tf[_tf["끝 (마감)"] != "진행 중"]["손익 (자본 대비)"]; _w, _l = _done[_done > 0], _done[_done <= 0]
+                        if len(_done) == 0: st.caption("끝난 거래가 아직 없습니다 (진행 중만 있음).")
+                        else: st.caption(f"끝난 거래 {len(_done)}번 · 승률 {(_done > 0).mean():.0%} · 평균 이익 {(_w.mean() if len(_w) else 0):+.1%} / 평균 손실 {(_l.mean() if len(_l) else 0):+.1%}"
+                                   + (f" (손익비 {_w.mean() / -_l.mean():.1f}배)" if len(_w) and len(_l) and _l.mean() < 0 else "") + f" · 합계 {_done.sum():+.1%} · 11년 평균: 승률 {_HR.get('trades', {}).get('win', 0):.0%} · 손익비 {_HR.get('trades', {}).get('payoff', 0):.1f}배")
+                        _tf["손익 (자본 대비)"] = _tf["손익 (자본 대비)"].map(lambda v: f"{v:+.1%}")
+                        st.dataframe(_tf, hide_index=True, width="stretch")
+                        st.caption("4시간 마감 기준·소수점 수량·비용 전이라 실제 계좌와 조금 다름 · 설정이 바뀌면 과거도 새 설정으로 다시 계산됨 (변경 기록은 근거·검증 탭)")
+
+                # ── △ 내 체결 기록 (자동, 12-16): 내 실전 포지션이 바뀔 때마다 저장 → 그때 앱 방향·마감 뒤 걸린 시간과 비교
+                with st.expander("△ 내 체결 기록 — 자동 (포지션을 바꿀 때마다)", expanded=False):
+                    _lg = [x_ for x_ in (st.session_state.POS.get("log") or []) if isinstance(x_, dict) and not x_.get("del")]
+                    try:
+                        _gok = bool(st.secrets.get("GIST_TOKEN")) and bool(st.secrets.get("GIST_ID"))
+                    except Exception:
+                        _gok = False
+                    if not _gok:
+                        st.caption("지금은 앱 서버 파일에만 저장돼 앱이 다시 켜지면 지워질 수 있음 — Streamlit Secrets에 GIST_TOKEN·GIST_ID를 넣으면 계속 남음")
+                    if not _lg:
+                        st.caption("아직 기록이 없습니다 — '카드대로 체결함'을 누르거나 '△ 내 실전 포지션'을 고치면 자동으로 쌓입니다.")
+                    else:
+                        _ft = lambda d_: "없음" if not isinstance(d_, dict) or d_.get("dir") == "없음" or float(d_.get("q", 0) or 0) <= 0 else f"{d_['dir']} {float(d_['q']):g}" + (f" @{float(d_['e']):,.2f}" if float(d_.get('e', 0) or 0) > 0 else "")
+                        _rw = []
+                        for x_ in reversed(_lg[-60:]):
+                            t_ = pd.Timestamp(float(x_.get("t", 0)), unit="s", tz="UTC"); nm_ = COINS.get(x_.get("s"), x_.get("s"))
+                            lc = t_.floor("4h"); ad = None
+                            if nm_ in P_:
+                                d_ = P_[nm_]; k_ = int((d_.index <= lc - pd.Timedelta(hours=4)).sum()) - 1
+                                if k_ >= 0: ad = float(np.sign(d_["p"].iloc[k_]))
+                            to = x_.get("to") or {}; my = {"롱": 1.0, "숏": -1.0}.get(to.get("dir"), 0.0) if float(to.get("q", 0) or 0) > 0 else 0.0
+                            _rw.append({"시각": t_.tz_convert("Asia/Seoul").strftime("%m-%d %H:%M"), "코인": nm_, "바꾸기 전": _ft(x_.get("from")), "바꾼 뒤": _ft(to), "출처": x_.get("src", ""),
+                                        "마감 뒤 (분)": int((t_ - lc).total_seconds() // 60), "그때 앱 방향": {1.0: "롱", -1.0: "숏", 0.0: "없음"}.get(ad, "—"),
+                                        "방향 일치": "—" if ad is None else ("✓" if my == ad else "✗")})
+                        _lf = pd.DataFrame(_rw); _real = _lf[~_lf["출처"].isin(["맞춤", "평단 수정"])]; _m = _real[_real["방향 일치"] != "—"]
+                        st.caption(f"기록 {len(_lf)}건 (체결 {len(_real)}건) · 앱 방향과 일치 {(_m['방향 일치'] == '✓').mean():.0%}" if len(_m) else f"기록 {len(_lf)}건 (체결 {len(_real)}건)")
+                        if len(_real): st.caption(f"마감 뒤 걸린 시간 중앙 {int(_real['마감 뒤 (분)'].median())}분 (4시간 늦으면 연 −11%p · 시장가는 −18%p — 실전 검증판 미달 때 여기서 원인 확인)")
+                        st.dataframe(_lf, hide_index=True, width="stretch")
+        except Exception as _e_h:
+            st.caption(f"기준 점검판·기록 계산 오류 (수익판은 아래 그대로): {_e_h}")
         st.divider()
         curve, TR = _sim(P_, pd.Timestamp(s_date).tz_localize("Asia/Seoul").tz_convert("UTC"), float(s_cap), float(s_mon), float(mult))
         if curve.empty:
