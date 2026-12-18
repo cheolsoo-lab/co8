@@ -9,9 +9,12 @@ import indicators as ta, novel as N, robust as RB, mtf as MT, patterns2 as P2, w
 FEE, FUND = 0.0003, 0.10 / (6 * 365)
 
 
-def positions(df: pd.DataFrame, flow6: pd.Series | None, mtf_on=True, wave_on=True, flow_on=True, trail_on=True, ex: pd.Series | None = None) -> pd.DataFrame:
+def positions(df: pd.DataFrame, flow6: pd.Series | None, mtf_on=True, wave_on=True, flow_on=True, trail_on=True, ex: pd.Series | None = None, dz: float = 0.0) -> pd.DataFrame:
+    """dz > 0: 추세·호흡 합친 점수 |d|가 dz 미만이면 쉼 (12-18 후보 '중립 구간' — 기본 0이면 지금 앱과 같음, 앱은 그림자 기록에만 씀)."""
     idx = df.index; c = df["close"].to_numpy(float); n = len(c); r = np.concatenate([[0.0], np.diff(np.log(c))])
-    sg = N.sigma(r); cap = np.minimum(N.TV / sg, N.LMAX); d = 0.5 * RB.tsmom_dir(r) + 0.5 * RB.breath_dir(r); base = N.band(d * cap, RL.BAND)
+    sg = N.sigma(r); cap = np.minimum(N.TV / sg, N.LMAX); d = 0.5 * RB.tsmom_dir(r) + 0.5 * RB.breath_dir(r)
+    if dz: d = np.where(np.abs(d) < dz, 0.0, d)
+    base = N.band(d * cap, RL.BAND)
     p = base.copy()
     if mtf_on:
         dD, _ = MT.tf_signal(ta.resample_ohlcv(df, "1D"), (5, 10, 20, 40, 60), (2, 3, 4), (3, 5, 10))
