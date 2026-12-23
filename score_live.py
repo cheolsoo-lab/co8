@@ -57,6 +57,7 @@ def simulate(P: dict, start, capital: float, monthly: float, mult: float) -> tup
     idx = P[next(iter(P))].index; _s = pd.Timestamp(start); _s = _s.tz_localize("UTC") if _s.tzinfo is None else _s.tz_convert("UTC"); idx = idx[idx >= _s]
     if len(idx) < 2: return pd.Series(dtype=float), pd.DataFrame()
     eq = capital; path = [eq]; trades = []; open_ = {}; month = idx[0].month; nc = len(P)
+    lim = (2.5 if mult > 2 else 1.35) * nc / max(mult, 1e-9)                  # 12-23: 매매 카드의 코인당 명목 상한(교차 자본 2.5배 · 격리 1.35배)과 같게 — 빼먹어서 앱 기록이 부풀려지던 문제
     for i in range(1, len(idx)):
         t0, t1 = idx[i - 1], idx[i]
         if t1.month != month: eq += monthly; month = t1.month
@@ -64,7 +65,7 @@ def simulate(P: dict, start, capital: float, monthly: float, mult: float) -> tup
         for coin, df in P.items():
             if t0 not in df.index or t1 not in df.index: continue
             p0 = df.at[t0, "p"]; prev = df["p"].shift(1).get(t0, 0.0); c0, c1 = df.at[t0, "close"], df.at[t1, "close"]
-            k = eq * mult / nc
+            k = eq * mult / nc; p0 = float(np.clip(p0, -lim, lim)); prev = float(np.clip(prev, -lim, lim)) if np.isfinite(prev) else 0.0
             g = k * (p0 * (c1 / c0 - 1) - FEE * abs(p0 - (prev if np.isfinite(prev) else 0.0)) - FUND * max(p0, 0)); gain += g
             sd = np.sign(p0) if abs(p0) > 1e-9 else 0.0; o = open_.get(coin)
             if o is None or sd != o["dir"]:

@@ -185,7 +185,7 @@ with st.expander("△ 설정", expanded=False):
     equity = float(st.session_state["equity"])
     if bmode.startswith("자동"):
         peak = float(st.session_state.get("peak", equity)); dep_pk = float(st.session_state.get("dep_pk", 0.0))
-        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="처음 2~3달은 3 → △ 내 수익의 실전 검증판이 '통과'면 5 (12-14 파동 2배/¼ 뒤엔 5가 6보다 50억 확률·하위 10% 모두 나음)")
+        mmax = st.select_slider("최대 배율", options=[3.0, 4.0, 5.0, 6.0], key="mmax", help="기본 3. △ 내 수익의 실전 검증판이 '통과'면 4까지, 5는 4로 60일 더 확인한 뒤 (12-23: 앞으로 수익이 과거의 절반이면 3년 중앙 3배율 ×3.0 · 4배율 ×2.7 · 5배율 ×2.2로 높일수록 나빠짐)")
         _base = max(equity - dep_pk, 0.0); peak = max(peak, _base); dd_now = 1 - _base / peak if peak > 0 else 0.0
         mult = round(float(mmax * np.clip((1 - dd_now - 0.5) / (0.5 * max(1 - dd_now, 1e-9)), 0, 1)), 1)
         st.caption(("지금이 고점" if dd_now < 0.005 else f"고점 대비 −{dd_now:.0%}") + f" → **이번 배율 {mult:g}** (최대 {mmax:g} · 고점에서 최대, −20%면 {mmax * 0.75:.1f}, −40%면 {mmax / 3:.1f}, −50%면 0 · 같은 규칙: 배율 = 최대 × (지금 − 고점의 절반) ÷ 지금의 절반)")
@@ -640,13 +640,18 @@ try:
 except Exception:
     DOM = None
 @st.cache_data(ttl=1800, show_spinner="돈의 흐름 읽는 중…")
-def load_flow():
+def load_flow(slot: str = ""):      # 12-23: slot = 지금 4H 칸 → 09·21시 마감 직후 최대 30분 옛 흐름 값을 쓰던 문제
     import flow_live as FLv
     return FLv.state()
 
 
+_slot4 = lambda: str((pd.Timestamp.now(tz="UTC") - pd.Timedelta(seconds=20)).floor("4h"))
 try:
-    FLW = load_flow()
+    FLW = load_flow(_slot4())
+    _f_end = min(FLW[c_]["series"].index[-1] for c_ in ("BTC", "ETH")) + pd.Timedelta(hours=6)
+    if _f_end < (pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=1)).floor("6h"):      # 방금 끝난 6시간 봉이 아직 안 올라옴 → 다음 새로고침 때 다시 받음
+        load_flow.clear()
+        tab_trade.caption(f"△ 돈의 흐름 자료가 {_f_end.tz_convert('Asia/Seoul'):%m-%d %H:%M} 것까지만 있음 — 1~2분 뒤 새로고침하면 목표가 조금 바뀔 수 있습니다")
 except Exception:
     FLW = None
 if FLW:
@@ -1152,6 +1157,30 @@ with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대�
 - 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
 """)
 
+with tab_info.expander("△ 전체 점검 — 실제 카드 규칙을 통째로 재현 · 오류와 보완 (12-23)", expanded=False):
+    st.markdown("""
+**왜**: 11년 연구는 '돈의 흐름 주머니'를 뺀 엔진 기준이었음. 실제 카드(흐름 + 30% 허용 폭 + 최소 크기 + 수량 반올림 + 실제 펀딩)를 통째로 돌려 봄. 비트겟 2022-08~2026-12, 배율 3, 지정가 0.02%.
+이 기간은 설정을 고를 때 이미 쓴 자료라 **앞으로의 기대 수익이 아님** — 설정끼리 비교하는 용도.
+
+**계산식**: 카드 ↔ 수익판 ↔ 전체 기록 계산이 500개 시점에서 모두 같음 (흐름 제외 부분).
+
+| 구성 | 연 수익 | 최대 낙폭 | 샤프 |
+|---|---|---|---|
+| 연구 엔진 (흐름 없음 · 이상적 체결) | +179% | −30% | 1.76 |
+| **실제 카드** | **+230%** | **−35%** | **1.77** |
+| 실제 카드에서 흐름만 끔 | +181% | −30% | 1.82 |
+| 시장가 0.06% | +188% | −40% | 1.57 |
+| 1시간 · 2시간 늦게 실행 | +228% · +247% | −39% · −36% | 1.76 · 1.84 |
+| 자본 월 1회 갱신 · 한 번도 안 고침 | +216% · +58% | −34% · −23% | 1.81 · 1.65 |
+
+**① 돈의 흐름 주머니는 지금 조합에서 위험 대비 이득이 확인되지 않음**: 같은 위험 +0.4%p (90% 구간 −17~+18), 앞 2년 +5.5 · 뒤 −3.8. 낙폭 −35%로 맞추면 켬(배율 2.95) +223% = 끔(배율 3.83) +224%. 켜면 배율을 약 1.3배 올린 것과 비슷. 시간을 어긋낸 가짜 흐름 40번보다는 모두 나아 정보는 있음 → 유지하되 2027-03-01에 재판정.
+**② 배율**: 과거 성적 그대로면 높을수록 크지만, 수익이 절반으로 줄면 3년 중앙 3 ×3.0 → 4 ×2.7 → 5 ×2.2, 하위 10% ×0.96 → ×0.80 → ×0.68 (낙폭 바닥 규칙 포함). 그래서 검증판 통과 뒤 안내를 5 → 4로 낮춤.
+**③ 몰림 위험**: 두 코인이 같은 방향으로 커지면 순노출이 자본의 최대 5배(3배 넘는 시간 3.2%). 4시간 한 봉 최악 −23%(배율 3), −38%(배율 5). 순노출 상한 2~4배는 모두 성적이 나빠져 채택 안 함.
+**④ 허용 폭**: 흐름을 켠 상태에선 10%가 30%보다 같은 위험 +3.6%p (0~+8), 끈 상태에선 줄여도 이득 없음 → 그림자 후보.
+**⑤ 고친 오류**: 09시·21시 마감 직후 흐름 값이 최대 30분 옛 값일 수 있던 문제 · 수익판·검증판이 카드의 코인당 상한(자본 2.5배)을 빼고 계산해 앱 기록이 부풀려지던 문제 (2022-08~ 연 +265% → +227%). '목표 계획'·'다음 목표까지'·'확실성' 표도 같은 상한을 넣어 다시 만듦 — 2,000 USDT·월 10만원·2032년 말 50억 달성(과거 성적 그대로): 배율 3 28% → 26%, 4 53% → 44%, 5 61% → 49%. 수익이 절반이면 어떤 배율도 1% 안팎.
+**⑥ 엇갈림 연구 정정**: 아래 '방향이 엇갈릴 때' 표는 흐름을 뺀 11년 엔진 기준. 실제 카드 기준으로는 ETH 끄기 +1.7%p (−5~+9), ETH를 BTC 쪽으로 −0.8%p (−13~+12)로 우연 범위. BTC 끄기는 −9.6%p로 분명히 손해.
+""")
+
 with tab_info.expander("△ 고래·세력 입장에서 — 그들이 남기는 흔적 15가지 시험 (12-23)", expanded=False):
     st.markdown("""
 **기획**: 고래 입장에서 '해야 하는 일'을 먼저 정리하고, 그 흔적을 4시간 자료로 잴 수 있는 신호로 바꿔, 앱 위 배수로 결과 보기 전에 적어 두고 한 번만 시험 (사전 등록 a38aa48e…). 판정 기준은 다른 연구와 같음.
@@ -1473,7 +1502,7 @@ with tab_info.expander("△ 기준 관리 — 언제·무엇을 바꾸나 · 경
 - 2년 구간 5개의 1등 설정이 매번 다르고, 구간끼리 순위 상관 +0.17. 지금 설정은 구간별 6~40등이지만 1등과 샤프 차이 0.05~0.23뿐.
 - 설정값 하나하나의 영향(나머지 평균)도 작음: 파동 1.93↔1.98 · 완충 1.95~1.98 · 추적 거리 1.95~1.97 · 호흡 비중 1.90~2.01.
 - → 숫자 미세 조정으로 얻을 것은 적고, 잡음을 쫓기 쉬움. 바꿀 때는 앞(~2021)·뒤(2022~) 둘 다 나아지고 다중 검정·교차 검토를 통과한 것만 (12-19부터 같은 낙폭 시험 포함).
-- 수익을 가장 크게 바꾸는 건 설정이 아니라 **배율(검증판 통과 → 5) · 체결(지정가·제때) · 자본 갱신 · 입금**.
+- 수익을 가장 크게 바꾸는 건 설정이 아니라 **배율(검증판 통과 → 4, 다시 확인 뒤 5) · 체결(지정가·제때) · 자본 갱신 · 입금**.
 
 **③ 경보 단계 — 오경보와 감지 시간** (지금 앱 손익을 30일 덩어리로 섞은 경로 · 처음 2년은 우위 그대로, 그 뒤 우위가 줄어든 세계)
 
@@ -1656,6 +1685,8 @@ with tab_info.expander("△ 흐름 정렬·파동·작은 변화 폭 재검토 �
 - **주의 ①** 52가지 전체 다중 검정(SPA) p = 0.56 → 통계로 확정된 개선은 아님. 채택 근거는 방향이 일정하고 코인·비용·지연·해마다 고르기에서 모두 + 라는 점.
 - **주의 ②** 같은 배율이면 노출이 약 1.2배 → 수익도 낙폭도 커짐. 비트겟 2022-08~ 기간(대략 계산) 배율 3: 연 +185% → +247%, 최대 낙폭 −33% → −38%, 샤프 1.92 → 1.93. 목표 계획·확실성 표도 새 값으로 다시 계산함 (같은 계산법으로 비교하면 배율 3·1년 중 −30% 낙폭 겪을 확률 44% → 61%).
 - 작은 변화는 두 단계로 거름: 신호 단계 0.175 (위 시험) + 주문 단계 30% 허용 폭 (12-13 시험, 아래 펼침).
+
+(12-23 정정: 아래 표는 코인당 상한을 빼고 계산한 옛 값 — 새 값은 △ 내 수익의 '목표 계획' 표)
 
 **검증 뒤 최대 배율 6 → 5** (낙폭 바닥 규칙 · 2,000 USDT · 월 10만원 · 2032년 말 50억 · 비트겟 2022-08~ 손익 30일 덩어리 3천 경로 · 세금 반영)
 
@@ -2749,8 +2780,8 @@ if SUMM:
                      f'font-size:0.92rem;color:#1f2937;margin-bottom:10px">{_head} │ {" · ".join(_bits)} │ 다음 확인 {SUMM[0]["next"]:%H:%M}</div>', unsafe_allow_html=True)
     _sd = {x["nm"]: x["side"] for x in SUMM if x["kind"] != "보류"}
     if _sd.get("BTC") and _sd.get("ETH") and _sd["BTC"] != _sd["ETH"]:   # 12-23: 방향이 엇갈릴 때 — 11년 시험 결과 (research/opp)
-        top_box.caption(f"△ 지금 BTC {_sd['BTC']} · ETH {_sd['ETH']} — 방향이 엇갈림. 11년 시험: 한쪽을 '꼬시기'로 보고 끄거나 BTC 방향을 따르면 손해 "
-                        "(ETH를 BTC 방향으로 −10.9%p/년 · ETH 끄기 −2.8%p · 둘 다 끄기 −11.9%p) → **두 카드를 각각 그대로**. "
+        top_box.caption(f"△ 지금 BTC {_sd['BTC']} · ETH {_sd['ETH']} — 방향이 엇갈림. 한쪽을 '꼬시기'로 골라내서 나아진 규칙이 없음 → **두 카드를 각각 그대로**. "
+                        "실제 카드 기준(2022-08~) ETH를 끄거나 BTC 쪽으로 돌려도 차이는 우연 범위, BTC를 끄면 −9.6%p/년. "
                         "반대 포지션은 서로 일부 헤지됨 — 묶음 위험이 같은 방향일 때의 보통 ¾, 두 크기가 비슷하면 약 0.4 (근거 탭 '방향이 엇갈릴 때')")
     _eqt = float(st.session_state.POS.get("eq_ts") or 0.0); _eqd = (_time.time() - _eqt) / 86400
     if _eqt <= 0 or _eqd >= 7:                                         # 12-14: 자본을 안 고치면 크기가 안 불어남 (1년 안 고침 +95% vs 매주 +135%, research/compound_freq.py)
@@ -2763,7 +2794,7 @@ def load_pos(sym, last_time, flags, dz=0.0):
     import score_live as SC
     df = data.drop_unclosed(data.fetch_candles(sym, "4H", 1600), "4H")
     try:
-        fl = load_flow()
+        fl = load_flow(_slot4())
         ser = fl[COINS[sym]]["series"] if (fl and flags[2]) else None
     except Exception:
         ser = None
@@ -2795,7 +2826,7 @@ def _sim(P, t, cap, mon, m):
 with tab_gain:
     # ── △ 실전 검증판 (12-13): 같은 기간 앱 기록과 실제 계좌를 나란히 → 최대 배율 6 판정 (입력칸은 계산이 실패해도 그려지게 try 밖) ──
     VF_M = 3.0                                             # 검증 기간 규칙 배율 (최대 3) — 지금 배율로 다시 계산하면 6으로 올린 뒤 판정이 뒤집힘
-    st.markdown("**△ 실전 검증판 — 최대 배율 5로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
+    st.markdown("**△ 실전 검증판 — 최대 배율 4로 올려도 되나** (60일 이상 · 실전이 같은 기간 앱 기록(배율 3)의 70% 이상)")
     _v = st.columns(4)
     _now_k = pd.Timestamp.now(tz="Asia/Seoul"); _today_d = _now_k.date(); _vmin = (_now_k - pd.Timedelta(days=170)).date()
     if st.session_state.get("vf_sd") and st.session_state["vf_sd"] < _vmin: st.session_state["vf_sd"] = _vmin
@@ -2831,7 +2862,7 @@ with tab_gain:
             elif _r_app <= 0:
                 _vd = "앱 기록도 손실 구간 → 올릴 근거 없음, 최대 배율 3 유지 (앱이 다시 이익일 때 판정)"
             elif _ok:
-                _vd = "통과 → △ 설정에서 최대 배율 5로 올려도 됨" if (_mx is None or _mx < 5) else f"통과 · 이미 최대 {_mx:g}" + (" (파동 강화 뒤엔 5 권장)" if _mx > 5 else "")
+                _vd = "통과 → △ 설정에서 최대 배율 4로 올려도 됨 (체결을 잘 따라왔다는 뜻이지, 앞으로의 수익을 보장하는 판정은 아님)" if (_mx is None or _mx < 4) else f"통과 · 이미 최대 {_mx:g}" + (" (4로 60일 확인한 뒤에만 권장)" if _mx > 4 else "")
             else:
                 _vd = "미달 → 최대 배율 3 유지 · 차이 원인 확인: 시장가 체결 · 마감 뒤 늦은 체결 · 카드와 다른 수량 · 입금 입력 누락"
             st.markdown(f"<div style='padding:8px 12px;border-radius:10px;background:{'#f1f7f3' if _vd.startswith('통과') else '#f8fafc'};border:1px solid #e5e7eb;font-size:0.92rem;margin-bottom:6px'><b>{_vd}</b></div>", unsafe_allow_html=True)
@@ -3039,19 +3070,20 @@ with tab_gain:
                 _year = g2.selectbox("목표 시점 (그해 12월)", [2028, 2029, 2030, 2031, 2032, 2033, 2034], index=4, key="plan_year")
                 _gk = {"1억원": 1e8, "10억원": 1e9, "50억원": 5e9}[_goal]
                 _nowk = pd.Timestamp.now(tz="Asia/Seoul"); _mo = max((int(_year) - _nowk.year) * 12 + 12 - _nowk.month, 1)
-                _ml = sorted(set([2.0, 3.0, 4.0, 6.0] + [float(mult)]))
+                _ml = sorted(set([2.0, 3.0, 4.0] + [float(mult)]))
                 _ye = tuple(k_ for k_ in range(_mo) if (_nowk.month + k_ + 1) % 12 == 0); _tx = tuple(k_ for k_ in _ye if _nowk.year + (_nowk.month + k_ + 1) // 12 - 1 >= 2029)
                 _pl = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table)
                 PT = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
                 P0 = _pl(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), tuple(_ml), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw)
-                if hasattr(PLv, "table_floor"):                                   # 실제로 쓰는 낙폭 바닥 규칙 (최대 3 = 지금 · 최대 6 = 검증 통과 뒤)
+                if hasattr(PLv, "table_floor"):                                   # 실제로 쓰는 낙폭 바닥 규칙 (최대 3 = 기본 · 4 = 검증 통과 뒤)
+                    _fl = tuple(sorted({3.0, 4.0, 5.0} | ({float(st.session_state.get("mmax", 3.0))} if bmode.startswith("자동") else set())))
                     _pf = st.cache_data(ttl=3600, show_spinner="목표 계획 계산 중…")(PLv.table_floor)
-                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
-                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), (3.0, 5.0, 6.0), _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
+                    PT = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), float(_dep_u), int(_mo), _fl, _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + PT
+                    P0 = _pf(str(STATE / "plan_base.json"), round(_e_real, 0), 0.0, int(_mo), _fl, _gk / krw, year_end=_ye, tax_at=_tx, tax_free=2.5e6 / krw) + P0
                 fk = lambda u_: (f"{u_ * krw / 1e8:,.1f}억" if u_ * krw >= 1e8 else f"{u_ * krw / 1e4:,.0f}만")
                 _dl = f"월 {_dep_m:g}만원"
                 _cur = (f"바닥 {float(st.session_state.get('mmax', 3.0)):g}" if bmode.startswith("자동") else float(mult))
-                _bl = lambda b_: ("▶" if b_ == _cur else "") + ({"바닥 3": "바닥3(지금)", "바닥 5": "바닥5(검증 뒤)", "바닥 6": "바닥6"}.get(b_, b_) if isinstance(b_, str) else f"고정×{b_:g}")
+                _bl = lambda b_: ("▶" if b_ == _cur else "") + ({"바닥 3": "바닥3(기본)", "바닥 4": "바닥4(검증 통과 뒤)", "바닥 5": "바닥5(4로 60일 더 뒤)", "바닥 6": "바닥6"}.get(b_, b_) if isinstance(b_, str) else f"고정×{b_:g}")
                 st.dataframe(pd.DataFrame({"배율": [_bl(r_["배율"]) for r_ in PT],
                                            "입금0·그대로": [f"달성 {q_['그대로']['p']:.0%} · {fk(q_['그대로']['med'])}" for q_ in P0],
                                            f"{_dep_m:g}만·그대로": [f"달성 {r_['그대로']['p']:.0%} · {fk(r_['그대로']['med'])}" for r_ in PT],
@@ -3059,7 +3091,7 @@ with tab_gain:
                                            "안 통함": [fk(r_["없음"]["med"]) for r_ in PT],
                                            "도중 낙폭": [f"{r_['그대로']['dd']:.0%} ~ {r_['절반']['dd10']:.0%}" for r_ in PT]}), hide_index=True, width="stretch")
                 st.caption(f"실제 자본 {_e_real:,.0f} USDT + {_dl}(≈{_dep_u:,.0f} USDT, 환율 {krw:,.0f}원) · {_mo}달 동안 · 넣을 돈 합계 약 {_dep_m * _mo:,.0f}만원 · 2029년부터 연 이익 중 250만원 넘는 몫 22% 세금 반영 · 금액은 중앙값(절반은 그보다 아래). '바닥' 줄 = 앱이 실제로 쓰는 낙폭 바닥 규칙(달마다 배율 다시 정함), '고정' 줄 = 배율을 안 바꿀 때 · 도중 낙폭은 바닥 줄은 입금 뺀 성과, 고정 줄은 자산 기준이라 서로 비교 못 함. "
-                           "'과거 그대로' = 비트겟 2022-08~ 검증 성적이 계속됨(가장 낙관적), '절반' = 평균 수익이 절반(검증 성적은 보통 실전에서 깎임), '안 통하면' = 우위 없음. "
+                           "12-23부터 코인당 상한(자본 2.5배)·30% 허용 폭·실제 펀딩까지 넣은 실제 카드 손익으로 계산. '과거 그대로' = 비트겟 2022-08~ 검증 성적이 계속됨(가장 낙관적), '절반' = 평균 수익이 절반(검증 성적은 보통 실전에서 깎임), '안 통하면' = 우위 없음. "
                            "낙폭은 월말 기준이라 실제 도중엔 더 깊을 수 있음. 배율을 올리면 목표 확률과 낙폭이 함께 커지고, 안 통하는 세계에서는 더 빨리 잃습니다.")
             except Exception as e_:
                 st.caption(f"목표 계획 계산 오류: {e_}")
