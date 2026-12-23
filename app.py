@@ -235,13 +235,18 @@ _ptxt = lambda s_, n_: (f"{n_} 없음" if st.session_state.get(f"pd_{s_}", "없�
                         else f"{n_} {st.session_state[f'pd_{s_}']} {float(st.session_state[f'pq_{s_}']):g} @{float(st.session_state.get(f'pe_{s_}', 0) or 0):,.2f}")
 _svt = float(st.session_state.POS.get("ts") or st.session_state.POS.get("_ts") or 0)
 with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for s_, n_ in COINS.items()) + (f" · 저장 {pd.Timestamp(_svt, unit='s', tz='UTC').tz_convert('Asia/Seoul'):%m-%d %H:%M}" if _svt > 0 else " · 저장 없음"), expanded=False):
-    pos_on = st.checkbox("내 포지션 기준으로 '지금 할 일' 계산 (끄면 앱 카드를 그대로 따랐다고 가정)", key="pos_on")
-    for _s, _n in COINS.items():
-        _c = st.columns([1.4, 1, 1])
-        _c[0].radio(f"{_n} 방향", ["없음", "롱", "숏"], horizontal=True, key=f"pd_{_s}")
-        _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
-        _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
-    st.caption("거래소 포지션 화면의 수량·평단 그대로 넣으면 저장됩니다(다시 들어와도 유지). 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
+    # 12-23: 한 칸 고칠 때마다 앱이 다시 돌고 창이 닫히던 문제 → 묶음 입력(form). 방향·수량·평단을 다 쓴 뒤 '적용'을 눌러야 반영·저장
+    #        (Enter를 눌러도 저장되지 않게 enter_to_submit=False — 적용 버튼으로만 저장)
+    with st.form("pos_form", border=False, enter_to_submit=False):
+        pos_on = st.checkbox("내 포지션 기준으로 '지금 할 일' 계산 (끄면 앱 카드를 그대로 따랐다고 가정)", key="pos_on")
+        for _s, _n in COINS.items():
+            _c = st.columns([1.4, 1, 1])
+            _c[0].radio(f"{_n} 방향", ["없음", "롱", "숏"], horizontal=True, key=f"pd_{_s}")
+            _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
+            _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
+        _pos_ok = st.form_submit_button("적용 — 이 값으로 저장", type="primary", width="stretch")
+    st.caption("방향·수량·평단을 모두 고친 뒤 **'적용'**을 눌러야 저장되고 '지금 할 일'에 반영됩니다 (누르기 전엔 앱이 다시 돌지 않음 · 적용 안 하고 나가면 고친 값은 버려짐). "
+               "거래소 포지션 화면의 수량·평단을 그대로 넣으면 됩니다. 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
 _Pn = {"equity": float(equity), "on": bool(pos_on), "peak": float(st.session_state.get("peak", equity) or equity), "dep_pk": float(st.session_state.get("dep_pk", 0.0) or 0.0), "mmax": float(st.session_state.get("mmax", 3.0) or 3.0), "dep_m": float(st.session_state.get("plan_dep", 10.0)),
        **{_s: {"dir": st.session_state[f"pd_{_s}"], "q": float(st.session_state[f"pq_{_s}"]), "e": float(st.session_state[f"pe_{_s}"])} for _s in COINS}}
 _Pn["eq_ts"] = _time.time() if (_cap_ok or float(st.session_state.POS.get("equity", -1)) != float(equity)) else float(st.session_state.POS.get("eq_ts") or 0.0)   # 자본 마지막으로 고친 때 (0 = 기록 없음)
@@ -264,6 +269,17 @@ else:
     st.session_state.pop("_log_src", None)
 if not st.session_state.get("_nf") and any(st.session_state.POS.get(k_) != v_ for k_, v_ in _Pn.items()):
     st.session_state.POS = _pos_save({**st.session_state.POS, **_Pn})
+if _pos_ok:                                                    # 12-23: 적용 결과를 알림으로 (창이 닫혀도 보이게)
+    _warn = [f"{n_}: 방향은 {_Pn[s_]['dir']}인데 수량 0 → '없음'으로 계산" for s_, n_ in COINS.items() if _Pn[s_]["dir"] != "없음" and _Pn[s_]["q"] <= 0]
+    _warn += [f"{n_}: 방향 {_Pn[s_]['dir']} · 평단 0 → 평단을 넣어 주세요" for s_, n_ in COINS.items() if _Pn[s_]["dir"] != "없음" and _Pn[s_]["q"] > 0 and _Pn[s_]["e"] <= 0]
+    _warn += [f"{n_}: 방향이 '없음'이라 수량 {_Pn[s_]['q']:g}은 무시" for s_, n_ in COINS.items() if _Pn[s_]["dir"] == "없음" and _Pn[s_]["q"] > 0]
+    _sum = " · ".join(_ptxt(s_, n_) for s_, n_ in COINS.items())
+    if st.session_state.get("_nf"):
+        st.toast(f"입력은 반영됨 ({_sum}) — 아직 저장 전입니다. 맨 위 '비트겟과 맞췄음'을 눌러야 저장됩니다.", icon="⚠️")
+    else:
+        st.toast(f"내 포지션 저장됨 — {_sum}", icon="✅")
+    for _w in _warn:
+        st.toast(_w, icon="⚠️")
 MY = {}
 if pos_on:
     for _s in COINS:
@@ -1136,6 +1152,46 @@ with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대�
 - 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
 """)
 
+with tab_info.expander("△ 방향이 엇갈릴 때 — BTC·ETH 중 어느 쪽이 진짜인가 · 꼬시기 판정 규칙 23가지 (12-23)", expanded=False):
+    st.markdown("""
+**기획**: 11년(2016-07~2026-12) 4시간봉에서 두 코인 앱 방향이 반대인 때를 모아, '꼬시기' 쪽을 골라 끄거나 BTC 방향을 따르는 규칙을 결과를 보기 전에 적어 두고 한 번만 시험 (사전 등록 a1b580d2… · 추가 0fb44ecc…). 판정 기준은 다른 연구와 같음 (같은 위험·같은 낙폭).
+
+**엇갈림은 흔하고 짧음**: 전체 시간의 25% · 623번 · 길이 중앙 5봉(20시간) · 60%가 하루 안에 끝남 · 30일 상관은 중앙 0.84.
+
+**엇갈릴 때 실제로 일어난 일**
+- 두 코인 다 계속 벌었음 (봉당): BTC +1.6bp (같은 방향일 때 +2.0) · ETH +0.6bp (같을 때 +2.5, 2022~엔 +0.2).
+- 7일 뒤 방향을 맞힌 비율: BTC 54% · ETH 50%. **ETH가 BTC 방향대로 간 비율 50%** — BTC 방향이 ETH의 다음 움직임을 알려 주지 않음.
+- 엇갈림이 끝날 때 돌아선 쪽: BTC 53% · ETH 47%. 'BTC 숏·ETH 롱'이면 BTC가 ETH 쪽(롱)으로 돌아선 경우가 59%.
+- 먼저 갈라선 쪽이 다시 돌아온 비율(꼬시기) 60% — 하지만 꼬시기는 작게 잃고(377번 합 −0.77), 진짜였던 40%는 큰 추세의 시작이라 크게 범(244번 합 +1.61).
+
+| 판정 규칙 (반대일 때만 적용) | 같은 위험 연 성장, 앱 대비 (앞 ~2021 / 뒤 2022~) | 이긴 해 |
+|---|---|---|
+| BTC 우선 — ETH를 BTC 방향으로 뒤집기 | −10.9%p (−16.7 / −4.4) | 3/11 |
+| BTC 우선 — ETH 끄기 · ETH ½ | −2.8%p (−5.6 / +0.2) · −0.9%p | 4/11 · 4/11 |
+| BTC 숏·ETH 롱일 때만 ETH 끄기 | +0.1%p (+0.2 / −0.1) | 6/11 |
+| ETH 우선 — BTC 끄기 · BTC ½ | −10.1%p · −4.2%p | 1/11 · 2/11 |
+| 둘 다 ½ · 둘 다 끄기 | −4.8%p · −11.9%p | 3/11 · 1/11 |
+| 방향 점수가 약한 쪽 끄기 | −4.8%p (−9.9 / +0.8) | 3/11 |
+| 나중에 뒤집힌 쪽(꼬시기 의심) 끄기 · 뒤집힌 지 하루 안만 | −9.1%p · −4.3%p | 1/11 · 2/11 |
+| ETH/BTC 비율 추세와 어긋나면 ETH 끄기 | −2.4%p | 2/11 |
+| BTC 일봉 · 주봉 방향과 다른 쪽 끄기 | −4.9%p · −7.5%p | 3/11 · 1/11 |
+| 같으면 ×1.25 · 반대면 ×0.75 | −3.8%p | 3/11 |
+
+20가지 전체 다중 검정(SPA) p = 0.92 → 앱보다 나은 규칙 없음.
+
+**추가 (위 결과를 본 뒤 정함 — 반대일 때 오히려 키우기)**: 반대면 둘 다 ×1.25 +1.3%p · ×1.5 +2.1%p · 묶음 변동성 맞춤(1~2배) +2.3%p (+3.2 / +1.3, 8/11년, t 1.56). 그러나 같은 낙폭으로 맞춘 2022~ 성장이 나빠지고(+168% → +152~164%) SPA p 0.115 → **탈락**. 묶음 변동성 맞춤만 그림자 후보로 두고 2027-03-01 정기 검토에서 새 자료로 다시 판정.
+
+**왜 고르면 손해인가**
+1. 엇갈림 중 봉마다 맞힌 비율은 두 코인 모두 약 49%로 반반이지만, 맞을 때 버는 폭이 틀릴 때 잃는 폭보다 큼 (BTC 1.24배 · ETH 1.11배) → 각 다리 평균이 + . 단 2022~ ETH 다리는 거의 0 (봉당 +0.05bp) — 그래서 2022~만 보면 ETH를 꺼도 차이가 없음(+0.2%p), 11년 전체로는 손해(−2.8%p).
+   - ETH 변동성은 BTC의 약 1.3배(연 74% vs 55%)지만, 앱이 코인별 변동성으로 크기를 나눠 엇갈릴 때 ETH 명목은 BTC의 약 절반, 위험은 0.78배 (묶음 위험의 38%). 엇갈린 날 하루 손실 하위 1%도 BTC 다리 −1.9% · ETH 다리 −1.6% (배율 1). 다만 엇갈린 날 최악 5일 중 4일은 ETH 단독 급변(2016·2019·2026-03-18).
+2. 반대 포지션은 서로 일부 헤지됨 — 묶음 위험이 같은 방향일 때의 보통 ¾, 두 크기가 비슷하면 약 0.4. 한쪽을 끄면 헤지가 풀려 같은 수익에 위험이 커짐.
+3. 'BTC를 따른다'는 가격이 함께 움직인다는 뜻이지, BTC의 **방향 신호**가 ETH 방향을 맞힌다는 뜻이 아님 (50%).
+
+- 교차 검토 (별도 검토자): 자료를 6개 시점에서 잘라 다시 계산해도 과거 값이 하나도 안 바뀜(미래 정보 없음) · 원자료 종가로 손익·판정을 따로 계산해 −10.9 · −2.8 · −11.9 · −10.1 · +1.3%p 모두 같게 재현 · 'ETH가 BTC 방향대로 간 비율'은 겹치지 않는 표본으로도 50% · 먼저 갈라선 쪽이 돌아온 377번은 합 −0.77로 작게 잃고, 버틴 244번은 합 +1.61로 크게 벌어 그 쪽을 끄면 손해.
+
+**결론 — 이 앱 규칙은 그대로.** 방향이 엇갈리면 **두 카드를 각각 그대로** 따르면 됩니다. 매매 탭 맨 위에 엇갈림 안내가 뜹니다.
+""")
+
 with tab_info.expander("△ 다코인 앱(3종)과 함께 운용 — 상관 · 같은 낙폭 자본 비율 · 실전 41건 (12-22)", expanded=False):
     st.markdown("""
 **기획**: 다코인 앱 엔진(v35.10)을 비트겟 상위 100개 4시간봉(2021-10~2026-12)에 다시 돌려 거래 2,222건(거시 필터 뒤)을 만들고, 보유 중 매일 평가한 계좌를 이 앱의 하루 손익과 같은 날 기준으로 맞춤. 실전 기록 41건 중 19건이 코인·시각까지 같게 재현(R도 거의 같음: LINK +8.17 / +7.76).
@@ -1392,7 +1448,7 @@ with tab_info.expander("△ 기준 관리 — 언제·무엇을 바꾸나 · 경
 
 **④ 자동 기록 (△ 내 수익 탭)**
 - **앱 추천 기록**: 최근 90일 앱 거래(방향·시작/끝·손익·크기)를 시세에서 매번 다시 계산 — 저장이 필요 없음.
-- **내 체결 기록**: '카드대로 체결함'이나 '내 실전 포지션'을 고칠 때마다 시각·전후 포지션을 저장 → 그때 앱 방향과 일치 여부·마감 뒤 걸린 시간을 보여 줌 ('비트겟과 맞췄음'·평단만 고친 줄은 통계에서 뺌). 저장할 때 Gist·파일에 있던 기록과 합쳐서 지워지지 않게 함. Gist를 설정해야 앱이 다시 켜져도 남음.
+- **내 체결 기록**: '카드대로 체결함'이나 '내 실전 포지션'을 고쳐 '적용'할 때마다 시각·전후 포지션을 저장 → 그때 앱 방향과 일치 여부·마감 뒤 걸린 시간을 보여 줌 ('비트겟과 맞췄음'·평단만 고친 줄은 통계에서 뺌). 저장할 때 Gist·파일에 있던 기록과 합쳐서 지워지지 않게 함. Gist를 설정해야 앱이 다시 켜져도 남음.
 - **변경 기록**: 설정을 바꾸거나 검토한 날·내용·근거 (아래 펼침) — 기준 점검판이 마지막 변경일을 보여 줌.
 - **손익 흔들림**: 30일 연환산 변동성(배율 3) 11년 중앙 42% · 상위 10% 79% · 상위 2.5% 124% → 넘으면 점검판에 표시.
 """)
@@ -2648,6 +2704,11 @@ if SUMM:
     _head = ((f"<b style='color:#b91c1c'>{'저장값 확인 전' if st.session_state.get('_nf') else '자료 실패'} → {'·'.join(_hold)} 주문 보류</b> · ") if _hold else "") + (("<b>할 일 있음</b> · " + " · ".join(f"{x['nm']} {KNAME.get(x['kind'], x['kind'])}" for x in _todo)) if _todo else ("나머지는 할 일 없음" if _hold else "<b>지금 할 일 없음</b> · 들고 기다리면 됩니다"))
     top_box.markdown(f'<div style="padding:9px 12px;border-radius:10px;background:{"#fde8e8" if _hold else ("#fff7e6" if _todo else "#f1f7f3")};border:1px solid {"#f5b5b5" if _hold else ("#f3d29b" if _todo else "#cfe5d7")};'
                      f'font-size:0.92rem;color:#1f2937;margin-bottom:10px">{_head} │ {" · ".join(_bits)} │ 다음 확인 {SUMM[0]["next"]:%H:%M}</div>', unsafe_allow_html=True)
+    _sd = {x["nm"]: x["side"] for x in SUMM if x["kind"] != "보류"}
+    if _sd.get("BTC") and _sd.get("ETH") and _sd["BTC"] != _sd["ETH"]:   # 12-23: 방향이 엇갈릴 때 — 11년 시험 결과 (research/opp)
+        top_box.caption(f"△ 지금 BTC {_sd['BTC']} · ETH {_sd['ETH']} — 방향이 엇갈림. 11년 시험: 한쪽을 '꼬시기'로 보고 끄거나 BTC 방향을 따르면 손해 "
+                        "(ETH를 BTC 방향으로 −10.9%p/년 · ETH 끄기 −2.8%p · 둘 다 끄기 −11.9%p) → **두 카드를 각각 그대로**. "
+                        "반대 포지션은 서로 일부 헤지됨 — 묶음 위험이 같은 방향일 때의 보통 ¾, 두 크기가 비슷하면 약 0.4 (근거 탭 '방향이 엇갈릴 때')")
     _eqt = float(st.session_state.POS.get("eq_ts") or 0.0); _eqd = (_time.time() - _eqt) / 86400
     if _eqt <= 0 or _eqd >= 7:                                         # 12-14: 자본을 안 고치면 크기가 안 불어남 (1년 안 고침 +95% vs 매주 +135%, research/compound_freq.py)
         top_box.caption(("△ 자본을 확인한 기록이 없습니다" if _eqt <= 0 else f"△ 자본을 {_eqd:.0f}일째 안 고쳤습니다") + " — 화면 맨 위(탭 위) 접힌 '△ 설정'을 눌러 펼치고 '선물 계좌 자본'에 지금 비트겟 총자산 → '자본 적용' (매주 고치면 연 +135%, 1년 안 고치면 +95%)")
@@ -2853,7 +2914,7 @@ with tab_gain:
                     if not _gok:
                         st.caption("지금은 앱 서버 파일에만 저장돼 앱이 다시 켜지면 지워질 수 있음 — Streamlit Secrets에 GIST_TOKEN·GIST_ID를 넣으면 계속 남음")
                     if not _lg:
-                        st.caption("아직 기록이 없습니다 — '카드대로 체결함'을 누르거나 '△ 내 실전 포지션'을 고치면 자동으로 쌓입니다.")
+                        st.caption("아직 기록이 없습니다 — '카드대로 체결함'을 누르거나 '△ 내 실전 포지션'을 고쳐 '적용'하면 자동으로 쌓입니다.")
                     else:
                         _ft = lambda d_: "없음" if not isinstance(d_, dict) or d_.get("dir") == "없음" or float(d_.get("q", 0) or 0) <= 0 else f"{d_['dir']} {float(d_['q']):g}" + (f" @{float(d_['e']):,.2f}" if float(d_.get('e', 0) or 0) > 0 else "")
                         _rw = []
