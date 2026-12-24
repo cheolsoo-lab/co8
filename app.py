@@ -1174,6 +1174,31 @@ with tab_info.expander("△ 코인 비중(÷2)·신호 비율 재검토 — 대�
 - 자료 주의: 코인베이스 2017년 불량 체결 봉(BTC 04-15, ETH 06-21)이 고가·저가 기반 계산을 왜곡 → 정리 뒤 다시 시험함.
 """)
 
+with tab_info.expander("△ 하이퍼리퀴드 고래 — 자동 기록과 자동 판정 (12-24 시작)", expanded=False):
+    try:
+        import whale_live as WHv
+        _wj = st.cache_data(ttl=3600, show_spinner=False)(WHv.load)()
+        _old_d = (pd.Timestamp.now(tz="UTC").normalize().tz_localize(None) - pd.Timestamp(_wj["last"])).days
+        st.markdown(f"**기록 {_wj['days']}일째** · 마지막 {_wj['last']}" + (f" · 다음 판정까지 약 {_wj['left']}일" if _wj.get("left") else " · 정해진 판정을 모두 마침"))
+        if _old_d >= 3: st.warning(f"고래 기록이 {_old_d}일째 멈춰 있습니다 — GitHub 저장소의 Actions 탭을 확인하세요.")
+        st.dataframe(pd.DataFrame([{"신호": n_, "상태": _wj["signals"][h_]["status"], "판정 기록": " · ".join(f"{k_}개 {t_['diff']:+.1%}/년 (p {t_['p']:.3f})" for k_, t_ in _wj["signals"][h_]["looks"].items()) or "-"} for h_, n_ in _wj["names"].items()]), hide_index=True, width="stretch")
+        for _c in ("BTC", "ETH"):
+            _w = _wj["now"][_c]
+            if _w.get("long") is not None: st.markdown(f"- {_c} 고래 롱 {_w['long'] / 1e6:,.0f}백만 · 숏 {_w['short'] / 1e6:,.0f}백만 달러 (지갑 {_w['wallets']:.0f}개) — 참고용, **매매에 안 씀**")
+    except FileNotFoundError:
+        st.caption("아직 기록이 없거나 저장소가 비공개라 앱에서 읽지 못합니다. GitHub 저장소의 Actions 탭에서 '고래 기록과 판정'을 한 번 실행하세요. 비공개 저장소라면 결과는 whale-data 가지의 README에서 볼 수 있습니다.")
+    except Exception as e_:
+        st.caption(f"고래 기록을 읽지 못했습니다 ({type(e_).__name__}) — 매매에는 영향 없음.")
+    st.markdown("""
+**하는 일**: 매일 한국 9시 23분쯤 GitHub가 하이퍼리퀴드 큰 지갑(자산 상위 1,000 + 이번 달 손익 상위 300)의 BTC·ETH 포지션·청산가를 저장하고, 같은 자리에서 판정까지 함.
+
+**신호 4가지 (기록 시작 전에 고정)**: 고래 전체 쏠림 따라가기 · 잘 버는 고래 따라가기 · 잃는 고래 반대로 · 30% 안 청산 물량이 많은 쪽으로. 시장조성자로 보이는 지갑은 뺌.
+
+**판정**: 신호가 365 · 545 · 730개 쌓였을 때 딱 3번. 앱에 작게 얹었을 때 같은 위험 성장이 늘고, 앞·뒤 절반과 BTC·ETH 각각에서 모두 +이고, p가 0.0083보다 작아야 합격. 앞의 60일은 기준을 만드는 데 써서 첫 판정은 약 14개월 뒤.
+- 가짜 자료 시험: 정보 없는 신호의 합격률 약 1%, 약한 신호(상관 0.1)는 20%, 뚜렷한 신호(0.2)는 72%를 잡아냄 → 약한 신호는 놓칠 수 있음.
+- 중간 성적은 일부러 안 보여 줌. 합격해도 앱 규칙은 자동으로 바뀌지 않고, 알림을 받은 뒤 확인하고 넣음.
+""")
+
 with tab_info.expander("△ 새 자료 찾기 — 비트파이넥스 큰손 잔고 · CME 기관 포지션 (12-24)", expanded=False):
     try:
         import bfx_live as BFv
