@@ -1,1 +1,44 @@
-
+name: 고래 기록과 판정
+on:
+  schedule:
+    - cron: "23 0 * * *"    # 한국 09:23
+    - cron: "23 6 * * *"    # 한국 15:23 (아침 기록이 실패했을 때만 다시)
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+concurrency: whale-data
+jobs:
+  whale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: 준비
+        run: |
+          pip install -q requests numpy pandas
+          pip install -q -r requirements.txt || true
+      - name: 기록 가지 열기
+        run: |
+          git config --global user.name "whale-bot"
+          git config --global user.email "whale-bot@users.noreply.github.com"
+          if git ls-remote --exit-code origin refs/heads/whale-data >/dev/null; then
+            git clone -q --depth 1 --branch whale-data "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" /tmp/wd
+          else
+            mkdir /tmp/wd && cd /tmp/wd && git init -q -b whale-data
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+      - name: 기록
+        run: python auto/whale_log.py /tmp/wd
+      - name: 판정
+        run: python auto/whale_judge.py /tmp/wd /tmp/notice.md
+      - name: 저장
+        run: |
+          cd /tmp/wd && git add -A
+          git diff --cached --quiet || (git commit -qm "고래 기록 $(date -u +%F)" && git push -q origin whale-data)
+      - name: 알림 (단계가 바뀐 날만)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          if [ -f /tmp/notice.md ]; then gh issue create -R "${{ github.repository }}" -t "고래 자동 판정 $(date -u +%F)" -F /tmp/notice.md; fi
