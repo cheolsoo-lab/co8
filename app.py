@@ -1398,7 +1398,7 @@ with tab_info.expander("△ 방향이 엇갈릴 때 — BTC·ETH 중 어느 쪽�
 
 - 교차 검토 (별도 검토자): 자료를 6개 시점에서 잘라 다시 계산해도 과거 값이 하나도 안 바뀜(미래 정보 없음) · 원자료 종가로 손익·판정을 따로 계산해 −10.9 · −2.8 · −11.9 · −10.1 · +1.3%p 모두 같게 재현 · 'ETH가 BTC 방향대로 간 비율'은 겹치지 않는 표본으로도 50% · 먼저 갈라선 쪽이 돌아온 377번은 합 −0.77로 작게 잃고, 버틴 244번은 합 +1.61로 크게 벌어 그 쪽을 끄면 손해.
 
-**결론 — 이 앱 규칙은 그대로.** 방향이 엇갈리면 **두 카드를 각각 그대로** 따르면 됩니다. 매매 탭 맨 위에 엇갈림 안내가 뜹니다.
+**결론 — 이 앱 규칙은 그대로.** 방향이 엇갈리면 **두 카드를 각각 그대로** 따르면 됩니다. 매매 탭 '지금 국면' 아래에 짧게 안내합니다.
 """)
 
 with tab_info.expander("△ 다코인 앱(3종)과 함께 운용 — 상관 · 같은 낙폭 자본 비율 · 실전 41건 (12-22)", expanded=False):
@@ -2916,18 +2916,11 @@ if SUMM:
     top_box.markdown(f'<div style="padding:9px 12px;border-radius:10px;background:{"#fde8e8" if _hold else ("#fff7e6" if _todo else "#f1f7f3")};border:1px solid {"#f5b5b5" if _hold else ("#f3d29b" if _todo else "#cfe5d7")};'
                      f'font-size:0.92rem;color:#1f2937;margin-bottom:10px">{_head} │ {" · ".join(_bits)} │ 다음 확인 {SUMM[0]["next"]:%H:%M}</div>', unsafe_allow_html=True)
     _sd = {x["nm"]: x["side"] for x in SUMM if x["kind"] != "보류"}
-    if _sd.get("BTC") and _sd.get("ETH") and _sd["BTC"] != _sd["ETH"]:   # 12-23: 방향이 엇갈릴 때 — 11년 시험 결과 (research/opp)
-        top_box.caption(f"△ 지금 BTC {_sd['BTC']} · ETH {_sd['ETH']} — 방향이 엇갈림. 한쪽을 '꼬시기'로 골라내서 나아진 규칙이 없음 → **두 카드를 각각 그대로**. "
-                        "실제 카드 기준(2022-08~) ETH를 끄거나 BTC 쪽으로 돌려도 차이는 우연 범위, BTC를 끄면 −9.6%p/년. "
-                        "반대 포지션은 서로 일부 헤지됨 — 묶음 위험이 같은 방향일 때의 보통 ¾, 두 크기가 비슷하면 약 0.4 (근거 탭 '방향이 엇갈릴 때')")
-    try:                                                                # 12-24: 지금 국면 · 운용법 (안내 전용 — 방향·수량은 카드가 정함)
+    try:                                                                # 12-24: 지금 국면 카드 (안내 전용 — 방향·수량은 아래 카드, 근거는 근거 탭 '상황별 운용법'·'방향이 엇갈릴 때')
         import style_live as SYv
-        _sl = [SYv.line(n_, _sd.get(n_), rows[s_][1]["style_rg"]) for s_, n_ in COINS.items() if s_ in rows and rows[s_][1].get("style_rg")]
-        for s_, n_ in COINS.items():
-            _fx = funding_24h(s_)
-            if _fx is not None and _fx <= SYv.FUND_X[s_]:
-                _sl.append(f"{n_} 펀딩이 24시간 안에 극단적 음수({_fx * 100:+.4f}%) — 숏이 몰린 상태라 급반등 위험. 카드 숏은 그대로 두되 더 늘리지 않기 (숏 ½은 그림자 후보)")
-        top_box.markdown("**△ 지금 국면 · 운용법** (안내 전용 — 방향·수량은 아래 카드)\n" + "\n".join("- " + x_ for x_ in _sl) + "\n- 어떤 국면에서도 손실 난 포지션에 물타기는 하지 않기 · 카드가 뒤집으라고 하면 뒤집기 (근거 탭 '상황별 운용법')")
+        _fxs = {n_: funding_24h(s_) for s_, n_ in COINS.items()}
+        _cd = [SYv.card(n_, _sd.get(n_), rows[s_][1]["style_rg"], _fxs[n_] is not None and _fxs[n_] <= SYv.FUND_X[s_]) for s_, n_ in COINS.items() if s_ in rows and rows[s_][1].get("style_rg")]
+        if _cd: top_box.markdown(SYv.box(_cd, {_sd.get("BTC"), _sd.get("ETH")} == {"롱", "숏"}), unsafe_allow_html=True)
     except Exception as e_:
         top_box.caption(f"국면 안내 계산 오류: {e_}")
     _eqt = float(st.session_state.POS.get("eq_ts") or 0.0); _eqd = (_time.time() - _eqt) / 86400
