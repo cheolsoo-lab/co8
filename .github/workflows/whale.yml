@@ -11,7 +11,7 @@ concurrency: whale-data
 jobs:
   whale:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,11 +34,16 @@ jobs:
         run: python auto/whale_log.py /tmp/wd
       - name: 판정
         run: python auto/whale_judge.py /tmp/wd /tmp/notice.md
+      - name: 코인끼리 펀딩 모의 기록과 판정
+        if: ${{ !cancelled() }}
+        run: test -d /tmp/wd/.git && python auto/carry_log.py /tmp/wd /tmp/notice.md
       - name: 저장
+        if: ${{ !cancelled() }}
         run: |
           cd /tmp/wd && git add -A
           git diff --cached --quiet || (git commit -qm "고래 기록 $(date -u +%F)" && git push -q origin whale-data)
       - name: 알림 (단계가 바뀐 날만)
+        if: ${{ !cancelled() }}
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          if [ -f /tmp/notice.md ]; then gh issue create -R "${{ github.repository }}" -t "고래 자동 판정 $(date -u +%F)" -F /tmp/notice.md; fi
+          if [ -f /tmp/notice.md ]; then gh issue create -R "${{ github.repository }}" -t "자동 판정 $(date -u +%F)" -F /tmp/notice.md; fi
