@@ -15,9 +15,9 @@ def repo() -> str | None:
     return None
 
 
-def load() -> dict:
+def load(name: str = "verdict.json") -> dict:
     r = repo()
     if not r: raise LookupError("저장소 주소를 찾지 못함")
-    q = requests.get(f"https://raw.githubusercontent.com/{r}/whale-data/verdict.json", timeout=8)
+    q = requests.get(f"https://raw.githubusercontent.com/{r}/whale-data/{name}", timeout=8)
     if q.status_code == 404: raise FileNotFoundError(r)
     q.raise_for_status(); return q.json()
