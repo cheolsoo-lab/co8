@@ -1,8 +1,8 @@
 # 코인끼리 펀딩 모의 기록
 
-상태 기록 중 · 끝난 주 0 · 다음 판정 26주 · 마지막 기록 2026-12-27
+상태 기록 중 · 끝난 주 0 · 다음 판정 26주 · 마지막 기록 2026-12-28
 
-이번 주 롱: ADA, SOL, AAVE, APT, BCH, PEPE, TRUMP, WLD, ONDO, MMT, WLFI, ICNT, INIT, STRK, BTW, O
+이번 주 롱: ADA, AAVE, FET, APT, BCH, FIL, PEPE, TRUMP, WLD, ONDO, MMT, WLFI, INIT, STRK, BTW, O
 
 이번 주 숏: HYPE, BNB, UNI, TAO, NEAR, VVV, PUMP, FARTCOIN, PIEVERSE, ZEC, BLESS, PONS, RIVER, POWER, EVAA, FIGHT
 
