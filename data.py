@@ -134,12 +134,15 @@ def fetch_candles(symbol: str, gran: str = "1H", bars: int = 1000, end_ms: int |
         raise RuntimeError(SOURCE[(symbol, gran)])
 
 
+HOLES: dict = {}                                                     # 받은 시세에서 빠진 자리 수 (0이어야 정상)
+
+
 def _fetch_bitget(symbol: str, gran: str = "1H", bars: int = 1000, end_ms: int | None = None) -> pd.DataFrame:
     """history-candles를 200개씩 거슬러 올라가며 수집."""
     frames, end = [], end_ms or int(time.time() * 1000) + GRAN_MS[gran]
     first = True
     got = 0
-    while got < bars:
+    while got < bars + 1:
         rows = _get("/api/v2/mix/market/history-candles",
                     {"symbol": symbol, "productType": PT, "granularity": gran,
                      "endTime": end, "limit": 200}, retries=2 if first else 4)
@@ -148,8 +151,8 @@ def _fetch_bitget(symbol: str, gran: str = "1H", bars: int = 1000, end_ms: int |
             break
         d = _to_df(rows)
         frames.append(d)
-        got += len(d)
-        new_end = int(d.index[0].timestamp() * 1000) - 1
+        got += len(d) - (0 if len(frames) == 1 else 1)
+        new_end = int(d.index[0].timestamp() * 1000) + GRAN_MS[gran]     # 12-29: 끝 시각은 '마감 시각' 기준이라 -1이면 200봉마다 한 봉이 빠졌음 → 한 봉 겹쳐 받고 중복 제거
         if new_end >= end:
             break
         end = new_end
@@ -157,8 +160,9 @@ def _fetch_bitget(symbol: str, gran: str = "1H", bars: int = 1000, end_ms: int |
     if not frames:
         raise RuntimeError("캔들 없음")
     df = pd.concat(frames).sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-    return df.iloc[-bars:]
+    df = df[~df.index.duplicated(keep="last")].iloc[-bars:]
+    HOLES[(symbol, gran)] = int((df.index.to_series().diff().dropna() > pd.Timedelta(milliseconds=GRAN_MS[gran])).sum())
+    return df
 
 
 def drop_unclosed(df: pd.DataFrame, gran: str) -> pd.DataFrame:

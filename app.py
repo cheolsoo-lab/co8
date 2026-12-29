@@ -95,14 +95,14 @@ def _pos_load() -> dict:
 
 
 def _merge_log(*logs):
-    """기록 합치기: (처음 시각, 코인)이 같으면 앞에 준 것(지금 화면 값)이 이김 · 최근 200줄."""
+    """기록 합치기: (처음 시각, 코인)이 같으면 앞에 준 것(지금 화면 값)이 이김 · 최근 1,000줄."""
     d = {}
     for lg in reversed(logs):
         for x_ in (lg or []):
             if isinstance(x_, dict):
                 try: d[(round(float(x_.get("t", 0)), 3), x_.get("s"))] = x_
                 except Exception: pass
-    return sorted(d.values(), key=lambda x_: float(x_.get("t", 0)))[-200:]
+    return sorted(d.values(), key=lambda x_: float(x_.get("t", 0)))[-1000:]
 
 
 def _pos_save(s: dict) -> dict:
@@ -238,13 +238,16 @@ _svt = float(st.session_state.POS.get("ts") or st.session_state.POS.get("_ts") o
 with st.expander("△ 내 실전 포지션 — " + " · ".join(_ptxt(s_, n_) for s_, n_ in COINS.items()) + (f" · 저장 {pd.Timestamp(_svt, unit='s', tz='UTC').tz_convert('Asia/Seoul'):%m-%d %H:%M}" if _svt > 0 else " · 저장 없음"), expanded=False):
     # 12-23: 한 칸 고칠 때마다 앱이 다시 돌고 창이 닫히던 문제 → 묶음 입력(form). 방향·수량·평단을 다 쓴 뒤 '적용'을 눌러야 반영·저장
     #        (Enter를 눌러도 저장되지 않게 enter_to_submit=False — 적용 버튼으로만 저장)
+    if st.session_state.pop("_px_reset", False):
+        for _s in COINS: st.session_state[f"px_{_s}"] = 0.0
     with st.form("pos_form", border=False, enter_to_submit=False):
         pos_on = st.checkbox("내 포지션 기준으로 '지금 할 일' 계산 (끄면 앱 카드를 그대로 따랐다고 가정)", key="pos_on")
         for _s, _n in COINS.items():
-            _c = st.columns([1.4, 1, 1])
+            _c = st.columns([1.4, 1, 1, 1])
             _c[0].radio(f"{_n} 방향", ["없음", "롱", "숏"], horizontal=True, key=f"pd_{_s}")
             _c[1].number_input(f"{_n} 수량", 0.0, 1_000_000.0, step=_STEP0[_s], format="%.4f" if _s == "BTCUSDT" else "%.2f", key=f"pq_{_s}")
             _c[2].number_input(f"{_n} 평단", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"pe_{_s}")
+            _c[3].number_input(f"{_n} 줄인·닫은 가격 (선택)", 0.0, 100_000_000.0, step=1.0 if _s == "BTCUSDT" else 0.01, format="%.1f" if _s == "BTCUSDT" else "%.2f", key=f"px_{_s}", help="손익 계산용. 줄이거나 닫거나 뒤집었을 때 실제 체결가를 넣으면 정확해짐. 0이면 '적용'을 누른 때의 시세로 계산")
         _pos_ok = st.form_submit_button("적용 — 이 값으로 저장", type="primary", width="stretch")
     st.caption("방향·수량·평단을 모두 고친 뒤 **'적용'**을 눌러야 저장되고 '지금 할 일'에 반영됩니다 (누르기 전엔 앱이 다시 돌지 않음 · 적용 안 하고 나가면 고친 값은 버려짐). "
                "거래소 포지션 화면의 수량·평단을 그대로 넣으면 됩니다. 카드대로 주문한 뒤엔 카드 아래 '카드대로 체결함'을 누르면 수량·평단이 자동으로 바뀝니다.")
@@ -255,16 +258,18 @@ _old = st.session_state.POS
 _key = lambda d_: (d_.get("dir"), round(float(d_.get("q", 0) or 0), 6), round(float(d_.get("e", 0) or 0), 4)) if isinstance(d_, dict) else None
 _chg = [s_ for s_ in COINS if _key(_old.get(s_)) is not None and _key(_old.get(s_)) != _key(_Pn[s_])]
 if _chg and not st.session_state.get("_nf"):                   # 12-16: 포지션을 바꿀 때마다 자동 기록 (직접 입력은 2분 안 연속 수정을 한 줄로)
-    _src = st.session_state.pop("_log_src", "직접 입력"); _lg = [dict(x_) for x_ in (_old.get("log") or []) if isinstance(x_, dict)][-199:]; _tn = _time.time()
+    _fpx = st.session_state.pop("_fill_px", None) or {s_: float(st.session_state.get(f"px_{s_}", 0) or 0) for s_ in COINS}; st.session_state["_px_reset"] = True      # 12-29: 체결가 (내 실전 손익용)
+    _src = st.session_state.pop("_log_src", "직접 입력"); _lg = [dict(x_) for x_ in (_old.get("log") or []) if isinstance(x_, dict)][-999:]; _tn = _time.time()
     for s_ in _chg:
         _o, _n = _old.get(s_) or {}, _Pn[s_]
         _sx = "평단 수정" if (_src == "직접 입력" and _o.get("dir") == _n["dir"] and abs(float(_o.get("q", 0) or 0) - _n["q"]) < 1e-12) else _src
         _last = _lg[-1] if _lg else None
         if _sx in ("직접 입력", "평단 수정") and _last and _last.get("s") == s_ and _last.get("src") in ("직접 입력", "평단 수정") and _tn - float(_last.get("t2", _last.get("t", 0))) < 120:
+            if _fpx.get(s_): _last["px"] = _fpx[s_]
             _last["to"] = _n; _last["t2"] = _tn                    # 2분 안 연속 수정은 한 줄 (처음 시각 t는 그대로 → 저장 때 합치기 열쇠)
             _last["del"] = _key(_last.get("from")) == _key(_n)        # 고쳤다가 되돌렸으면 지운 줄로 표시
         else:
-            _lg.append({"t": _tn, "t2": _tn, "s": s_, "from": _o, "to": _n, "src": _sx})
+            _lg.append({"t": _tn, "t2": _tn, "s": s_, "from": _o, "to": _n, "src": _sx, **({"px": _fpx[s_]} if _fpx.get(s_) else {})})
     _Pn["log"] = _lg
 else:
     st.session_state.pop("_log_src", None)
@@ -1061,7 +1066,7 @@ for i_c, (sym, nm) in enumerate(COINS.items()):
                 _np = {"dir": "롱" if q_do > 0 else "숏", "q": abs(q_do), "e": float(ref_e)}
             _lbl = "포지션 없음" if _np["dir"] == "없음" else f"{_np['dir']} {_np['q']:.{dq}f} @{_np['e']:,.{pf}f}"
             if st.button(f"{nm} 카드대로 체결함 → 내 포지션 {_lbl}로 저장", key=f"fill_{sym}", help="다 체결된 뒤 누르기. 체결가는 지금 호가로 계산 — 일부만 체결됐거나 평단이 다르면 위 '내 실전 포지션'에서 고치면 됩니다"):
-                st.session_state["_pos_pending"] = {sym: _np}
+                st.session_state["_pos_pending"] = {sym: _np}; st.session_state["_fill_px"] = {sym: float(_fill)}
                 st.rerun()
     if mood:
         tab_info.markdown(f'<div style="font-size:0.85rem;color:#4b5563;line-height:1.5">{mood}</div>', unsafe_allow_html=True)
@@ -1183,6 +1188,39 @@ def _stage(months, ret, lev):
     k = 1 if h < .25 else 2 if h < .35 else 3 if h < .45 else 4
     return h, min(k, 2 if months < 12 else 3 if months < 24 else 4)
 
+
+with tab_info.expander("△ ETH 다시 보기 — 부진 원인과 새 방향 분석 (12-29)", expanded=False):
+    st.markdown("""
+**진단**: 최근 180일 ETH 손익 +3.4%(배율 1)는 2022년 뒤 같은 길이 구간 중 **하위 1%**. 같은 기간 BTC는 +30.9%로 정상.
+
+| 무엇이 문제인가 (ETH만, 최근 180일) | 결과 |
+|---|---|
+| **흐름 정렬 역가중** | 끄면 +2.0% → +17.6% → **부진의 주원인**. 단 2024·2025년엔 크게 도움 |
+| 변동성 예측 크기 | 실제/예측 0.99로 정확. 크기를 바꿔도 손익 차이는 우연 범위 |
+| 잦은 뒤집기 (24시간 유지 · 두 번 확인) | −0.2 · +0.3%p → 원인 아님 |
+| 시세 받기 버그 (12-29 고침) | 200봉마다 한 봉이 빠지고 있었음. 방향은 거의 같고 크기가 크게 틀린 마감이 2~3% → ETH 부진의 원인은 아님 |
+| 우연인가 | 앞으로 우위가 과거의 절반이면 이런 반년은 셋에 한 번꼴 |
+
+**ETH 새 방향 분석 — BTC 신호 절반 섞기** (ETH는 BTC를 따라가는 힘이 커서, 자기 차트만 보면 가짜 흐름에 흔들림)
+
+| 시험 | 지금 앱 | BTC 섞기 |
+|---|---|---|
+| ETH 11년 샤프 (흐름 제외) | 1.92 | 2.01 |
+| 같은 위험 연 차이: 2017~21 / 2022~ | — | **−4.6** / **+8.4%p** |
+| 2022~26 해마다 | — | +2 · +10 · +5 · +11 · +14%p |
+| 실제 카드 (두 코인, 2022-08~) | 샤프 2.02 | 2.12 (+7.5%p, −6~+22) |
+| 2025년~ ETH만 | 1.60 | **1.98** |
+| 맞춘 적 없는 알트 상위 50 / 20 | 0.98 / 0.98 | 1.16 / 1.13 |
+| 위약: 알트에 ETH 신호 섞기 | 0.98 / 0.98 | 0.94 / 0.91 (효과 없음) |
+| 신호를 하루 늦게 | — | +5.4%p |
+
+- **앱을 모르는 설계자**에게 2024년까지 자료로 ETH 전략을 새로 만들게 했더니 스스로 'ETH 추세와 BTC 추세 반반'을 골랐음. 그 전략 자체는 봉인 2025~ 샤프 0.72로 앱보다 약함 → 통째로 바꿀 이유는 없음.
+- **아직 켜지 않는 이유**: 2021년까지는 손해라 '앞·뒤 모두 +' 기준 미달, 24개 후보 다중 검정 p 0.90. → **2027-03-01 채택 후보**로 두고 매일 비교.
+- 탈락: 롱·숏 다른 속도(−8.3 · −3.9%p), 빠르게·느리게(−5.6 · −6.1), 알트 지수 섞기(−0.3), BTC와 어긋나면 ½(+0.3), 백지안 섞기(카드 −11), 변동성 5가지(−4.0~+1.0).
+
+**24시간 예상 폭**: 1·7·30일 변동을 함께 보는 방식(HAR)으로 새로 표시. 2022-08까지 자료로 맞춰 그 뒤로 확인 — 실제 이동이 표시 폭 안에 든 비율 69% (최근 60일 70%). 방향이 아니라 흔들림 크기.
+""")
+    ethx_box = st.empty()
 
 with tab_info.expander("△ 목표 도달 분석 — 기준·흐름·평단가·수량을 의심해 보기 (12-27)", expanded=False):
     st.markdown("""
@@ -3158,6 +3196,69 @@ def load_pos(sym, last_time, flags, dz=0.0):
     except Exception:
         exz = None
     return SC.positions(df, ser, *flags[:4], ex=exz, dz=dz) if dz else SC.positions(df, ser, *flags[:4], ex=exz)
+
+
+_hl = {s_: data.HOLES.get((s_, "4H"), 0) for s_ in COINS} if hasattr(data, "HOLES") else {}
+if any(_hl.values()): top_box.warning("4시간 시세에 빠진 봉이 있습니다 (" + " · ".join(f"{COINS[s_]} {n_}곳" for s_, n_ in _hl.items() if n_) + ") — 수량이 틀릴 수 있으니 몇 분 뒤 새로고침하세요.")
+@st.cache_data(ttl=300, show_spinner="내 실전 손익 계산 중…")
+def my_trades(sym, log_js, now_js, now_ts, last, fee):
+    import pnl_live as PL
+    lg = json.loads(log_js); t0 = float(lg[0]["t"]) if lg else float(now_ts); fd = PL.funding(sym, t0) if t0 > 0 else []
+    memo = {}
+    def px(t):
+        k = int(t // 60)
+        if k not in memo: memo[k] = PL.price_at(sym, t)
+        return memo[k]
+    return PL.trades(lg, json.loads(now_js), now_ts, last, fd or [], px, fee), fd is not None, t0
+
+
+MYT = None
+if not st.session_state.get("_nf"):
+    try:                                                                # 12-29: 내 실전 손익 — 입력한 평단·수량 기록으로 계산 (수수료·펀딩비 포함)
+        import pnl_live as PLv
+        _fee = 2e-4 if MAKER else 6e-4; MYT = {}
+        for s_, n_ in COINS.items():
+            if s_ not in rows: continue
+            _l1 = [{k_: x_.get(k_) for k_ in ("t", "from", "to", "px")} for x_ in (st.session_state.POS.get("log") or []) if isinstance(x_, dict) and x_.get("s") == s_ and not x_.get("del")]
+            _lp = live_px(s_); _lp = float(_lp[0]) if _lp else float(rows[s_][1]["close"])
+            MYT[n_] = my_trades(s_, json.dumps(_l1), json.dumps(st.session_state.POS.get(s_) or {}), float(st.session_state.POS.get("ts") or 0), _lp, _fee)
+        _all = [x_ for v_ in MYT.values() for x_ in v_[0]]
+        if _all:
+            _sm = PLv.summary(_all); _t0 = min(v_[2] for v_ in MYT.values() if v_[0])
+            top_box.markdown(f"△ 내 손익 ({pd.Timestamp(_t0, unit='s', tz='UTC').tz_convert('Asia/Seoul'):%m-%d}부터) │ 번 돈 {_sm['gain']:+,.2f} │ 잃은 돈 {_sm['loss']:+,.2f} │ **순손익 {_sm['net']:+,.2f} USDT** (수수료·펀딩비 뺀 값)")
+    except Exception as e_:
+        MYT = None; top_box.caption(f"내 손익 계산 오류: {type(e_).__name__} — 매매에는 영향 없음")
+with tab_gain:
+    st.markdown("**△ 내 실전 손익 — 입력한 평단·수량으로 계산**")
+    _all = [x_ for v_ in (MYT or {}).values() for x_ in v_[0]]
+    if not _all:
+        st.caption("맨 위 안내대로 포지션을 비트겟과 맞추면 나옵니다." if st.session_state.get("_nf") else "아직 기록이 없습니다 — '내 실전 포지션'을 적용하거나 '카드대로 체결함'을 누르면 쌓입니다.")
+    else:
+        _tb = [{"": n_, **{k_: z_[v2_] for k_, v2_ in (("번 돈", "gain"), ("잃은 돈", "loss"), ("순손익", "net"), ("그중 수수료", "fee"), ("그중 펀딩비", "fund"))}, "이긴 거래": f"{z_['w']} / {z_['n']}"}
+               for n_, z_ in [(k_, PLv.summary(v_[0])) for k_, v_ in MYT.items() if v_[0]] + [(d_, PLv.summary([x_ for x_ in _all if x_["dir"] == d_])) for d_ in ("롱", "숏") if any(x_["dir"] == d_ for x_ in _all)] + [("합계", PLv.summary(_all))]]
+        for r_ in _tb: r_["그중 수수료"] = -r_["그중 수수료"]
+        st.dataframe(pd.DataFrame(_tb).style.format({k_: "{:+,.2f}" for k_ in ("번 돈", "잃은 돈", "순손익", "그중 수수료", "그중 펀딩비")}), hide_index=True, width="stretch")
+        _sm = PLv.summary(_all); _nl = _sm["n"] - _sm["w"]; _po = (_sm["gain"] / _sm["w"]) / (-_sm["loss"] / _nl) if _sm["w"] and _nl and _sm["loss"] < 0 else None; _op = sum(x_["open"] for x_ in _all)
+        st.caption(f"단위 USDT · 거래 {_sm['n']}번" + (f" (들고 있는 {_op}번은 지금 가격으로 평가)" if _op else "") + f" · 승률 {_sm['w'] / _sm['n']:.0%}" + (f" · 손익비 {_po:.1f}배" if _po else "")
+                   + " · 이 방식은 열 번에 세 번쯤만 이겨서 **승률보다 손익비**(2.3배 위)를 봐야 함"
+                   + (f" · 아직 {_sm['n']}번이라 판단하기 이름 (30번부터 참고)" if _sm["n"] < 30 else ""))
+        st.caption(f"수수료 {_fee:.2%} · 펀딩비는 비트겟 실제 정산 · 닫은 가격을 안 적으면 '적용' 누른 때의 시세로 계산" + ("" if all(v_[1] for v_ in MYT.values()) else " · **펀딩비를 못 받아 빠져 있음**"))
+    st.divider()
+
+ETHX = None
+if not SWING:
+    try:                                                                # 12-29: ETH 비교 한 줄 (안내 전용 — 주문은 카드대로)
+        import eth_live as EL
+        _es = {n_: s_ for s_, n_ in COINS.items()}
+        if all(_es.get(n_) in rows for n_ in ("BTC", "ETH")):
+            _fl = (MTF, WAVE, FLOW, TRAIL, EXCH); _pe, _pb = (load_pos(_es[n_], str(rows[_es[n_]][0].index[-1]), _fl).p for n_ in ("ETH", "BTC"))
+            _de, _db = (rows[_es[n_]][0] for n_ in ("ETH", "BTC")); _de, _db = _de.loc[_de.index.isin(_pe.index)], _db.loc[_db.index.isin(_pb.index)]
+            _pe, _pb = _pe.reindex(_de.index), _pb.reindex(_db.index); _pm = EL.mix(_de, _pe, _db, _pb); ETHX = EL.track(_de, _pe, _pm)
+            _w = lambda x: "쉼" if abs(x) < 0.005 else f"{'롱' if x > 0 else '숏'} {abs(x):.0%}"
+            ethx_box.markdown(f"**비교 기록** (12-29부터 {ETHX['days']}일, 배율 1): 지금 앱 {ETHX['card']:+.1%} │ BTC 섞기 {ETHX['mix']:+.1%}")
+            top_box.markdown(f"△ ETH 비교 │ 지금 앱 {_w(float(_pe.iloc[-1]))} │ BTC 신호 절반 섞으면 {_w(float(_pm.iloc[-1]))} (시험) │ 24시간 예상 폭 ±{EL.har24(_de, 'ETH'):.1%}")
+    except Exception as e_:
+        top_box.caption(f"ETH 비교 계산 오류: {type(e_).__name__} — 매매에는 영향 없음")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
