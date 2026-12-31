@@ -1,21 +1,21 @@
 {
- "updated": "2026-12-30T07:00:42+00:00",
+ "updated": "2026-12-31T07:03:04+00:00",
  "status": "기록 중",
  "looks": {},
  "weeks": 0,
  "next_look": 26,
  "start": "2026-12-27",
- "last": "2026-12-30",
+ "last": "2026-12-31",
  "n": 32,
  "long": [
   "ADA",
-  "APT",
   "AAVE",
-  "FET",
   "BCH",
+  "APT",
+  "FET",
   "FIL",
-  "TRUMP",
   "PEPE",
+  "TRUMP",
   "WLD",
   "ONDO",
   "MMT",
@@ -27,8 +27,8 @@
  ],
  "short": [
   "HYPE",
-  "BNB",
   "NEAR",
+  "BNB",
   "UNI",
   "VVV",
   "PUMP",
@@ -40,7 +40,7 @@
   "PONS",
   "RIVER",
   "POWER",
-  "FIGHT",
-  "EVAA"
+  "EVAA",
+  "FIGHT"
  ]
 }
